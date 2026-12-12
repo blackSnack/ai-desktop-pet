@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use pet_gateway::{Gateway, GatewayError, GenerateRequest, ImageMedia, Protocol, ReferenceImage, TransportPolicy};
+use pet_gateway::{list_magpie_image_models, Gateway, GatewayError, GenerateRequest, ImageMedia, Protocol, ReferenceImage, TransportPolicy};
 use serde_json::{json, Value};
 use std::{io::Cursor, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, task::JoinHandle, time::timeout};
@@ -35,7 +35,8 @@ async fn fixture(status: &str, headers: &str, body: String) -> (String, JoinHand
             };
             let header = String::from_utf8(raw[..header_end].to_vec()).unwrap();
             let content_length: usize = header.lines().filter_map(|line| line.split_once(':'))
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length")).unwrap().1.trim().parse().unwrap();
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.trim().parse().unwrap());
             assert!(content_length < 64 * 1024);
             while raw.len() - header_end < content_length {
                 let mut buf = [0; 4096];
@@ -203,4 +204,72 @@ fn rejects_plain_http_beyond_trusted_scope_and_invalid_paths() {
     }
     assert_eq!(Gateway::new("https://example.com/v1beta", Protocol::GeminiGenerateContent,
         "../different-action", None, POLICY).err(), Some(GatewayError::InvalidConfiguration));
+}
+
+
+#[tokio::test]
+async fn magpie_catalog_reads_only_image_edit_metadata_with_explicit_groups() {
+    let (origin, worker) = fixture("200 OK", "", json!({"data":[
+        {"id":"gflow/nano3","kind":"image","display_name":"Nano Banana 3","owned_by":"gflow",
+            "supported_endpoint_types":["image-generation","image-edit"]},
+        {"id":"group/best","display_name":"Pictures","kind":"image",
+            "supported_endpoint_types":["image-edit"]},
+        {"id":"route/legacy","display_name":"Legacy"},
+        {"id":"gflow/nano3","display_name":"Unverified duplicate"},
+        {"id":"draw/text-only","kind":"image","supported_endpoint_types":["image-generation"]},
+        {"id":"example/vision-chat","kind":"chat","modalities":{"input":["text","image"],"output":["text"]}},
+        {"id":"example/old-vision-chat","modalities":{"input":["text","image"],"output":["text"]}},
+        {"id":"movie/video","kind":"video","supported_endpoint_types":["video"]},
+        {"id":"broken?token=something","kind":"image","supported_endpoint_types":["image-edit"]},
+        {"id":"safe/example","display_name":"bad\u{202e}label","kind":"image"}
+    ]}).to_string()).await;
+    let catalog = list_magpie_image_models(&format!("{origin}/provider/v1/"), Some("fixture-key"), POLICY).await.unwrap();
+    let (header, bytes) = worker.await.unwrap();
+    assert!(header.starts_with("GET /provider/v1/models?kind=image HTTP/1.1\r\n"));
+    assert!(header.to_ascii_lowercase().contains("authorization: bearer fixture-key"));
+    assert!(bytes.is_empty());
+    assert!(catalog.incomplete);
+    let ids: Vec<_> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gflow/nano3", "group/best", "route/legacy", "safe/example"]);
+    assert_eq!(catalog.models[0].label,"Nano Banana 3");
+    assert_eq!(catalog.models[0].provider.as_deref(),Some("gflow"));
+    assert!(catalog.models[0].verified);
+    assert!(!catalog.models[0].is_group);
+    assert!(catalog.models[1].is_group);
+    assert!(catalog.models[1].verified);
+    assert!(!catalog.models[2].verified);
+    assert!(!catalog.models[2].is_group); // Slash does not imply a group.
+    assert_eq!(catalog.models[3].label,"safe/example");
+}
+
+#[tokio::test]
+async fn magpie_catalog_uses_documented_v1_on_a_bare_host_and_distinguishes_empty() {
+    let (origin, worker) = fixture("200 OK", "", r#"{"data":[]}"#.into()).await;
+    let catalog = list_magpie_image_models(&origin, None, POLICY).await.unwrap();
+    let (header, bytes) = worker.await.unwrap();
+    assert!(header.starts_with("GET /v1/models?kind=image HTTP/1.1\r\n"));
+    assert!(!header.to_ascii_lowercase().contains("authorization:"));
+    assert!(bytes.is_empty() && catalog.models.is_empty() && !catalog.incomplete);
+}
+
+#[tokio::test]
+async fn magpie_catalog_rejects_redirects_errors_and_invalid_bodies() {
+    for (status, headers, body, expected) in [
+        ("307 Temporary Redirect", "Location: http://127.0.0.1:1/never\r\n", "".into(), GatewayError::RedirectRefused),
+        ("401 Unauthorized", "", "{}".into(), GatewayError::Authentication(401)),
+        ("404 Not Found", "", "{}".into(), GatewayError::EndpointUnsupported(404)),
+        ("429 Too Many Requests", "", "{}".into(), GatewayError::RateLimited),
+        ("200 OK", "", r#"{"data":"invalid"}"#.into(), GatewayError::InvalidResponse),
+        ("200 OK", "", "x".repeat(1024*1024+1), GatewayError::ResponseTooLarge),
+    ] {
+        let (origin, worker) = fixture(status, headers, body).await;
+        assert_eq!(list_magpie_image_models(&origin, Some("fixture-key"), POLICY).await.err(), Some(expected));
+        // For the advertised oversized value the client may close while the
+        // server still writes bytes. Ignore its expected send-side reset.
+        let _ = worker.await;
+    }
+    assert_eq!(list_magpie_image_models("http://192.168.10.20/v1", Some("fixture-key"),
+        TransportPolicy::AllowUnauthenticatedPrivateHttp).await.err(), Some(GatewayError::InsecureTransport));
+    assert_eq!(list_magpie_image_models("http://127.0.0.1:1/v1?redirect=off", None, POLICY).await.err(),
+        Some(GatewayError::InvalidConfiguration));
 }

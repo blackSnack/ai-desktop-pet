@@ -156,6 +156,47 @@ fn valid_ticket(ticket: &str) -> bool {
     (16..=64).contains(&ticket.len()) && ticket.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogProfile {
+    protocol: Protocol,
+    api_root: String,
+    credential: Option<String>,
+    allow_private_http: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModel {
+    id: String,
+    label: String,
+    provider: Option<String>,
+    is_group: bool,
+    verified: bool,
+}
+
+#[derive(Serialize)]
+pub struct CatalogResponse { models: Vec<CatalogModel>, incomplete: bool }
+
+#[tauri::command]
+pub async fn list_image_models(window: tauri::WebviewWindow, profile: CatalogProfile) -> Result<CatalogResponse> {
+    if window.label() != "main" { return Err("catalog-unsupported"); }
+    if !matches!(profile.protocol, Protocol::Magpie) { return Err("catalog-unsupported"); }
+    if profile.api_root.len() > 2048 { return Err("profile-invalid"); }
+    let policy = if profile.allow_private_http { TransportPolicy::AllowUnauthenticatedPrivateHttp }
+        else { TransportPolicy::HttpsOrLoopback };
+    let catalog = pet_gateway::list_magpie_image_models(
+        &profile.api_root, profile.credential.as_deref(), policy,
+    ).await.map_err(|error| match error {
+        GatewayError::EndpointUnsupported(_) => "catalog-unsupported",
+        GatewayError::InvalidResponse | GatewayError::ResponseTooLarge => "catalog-invalid",
+        other => classify(other),
+    })?;
+    Ok(CatalogResponse { incomplete: catalog.incomplete, models: catalog.models.into_iter().map(|m| CatalogModel {
+        id: m.id, label: m.label, provider: m.provider, is_group: m.is_group, verified: m.verified,
+    }).collect() })
+}
+
 #[tauri::command]
 pub fn set_image_profile(state: State<'_, Native>, profile: ProfileInput) -> Result<()> {
     let ProfileInput { protocol, api_root, model, credential, allow_private_http } = profile;
