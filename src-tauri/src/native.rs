@@ -1,0 +1,371 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{imageops, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use pet_gateway::{GenerateRequest, Gateway, GatewayError, ImageMedia, ReferenceImage, TransportPolicy};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+use tauri::State;
+
+const MAX_REFERENCE: usize = 8 * 1024 * 1024;
+const MAX_INPUT_SIDE: u32 = 4096;
+const MAX_INPUT_PIXELS: u64 = 16_000_000;
+const FRAME_SIDE: u32 = 512;
+const REQUEST_CAP: u32 = 24;
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInput {
+    protocol: Protocol,
+    api_root: String,
+    model: String,
+    credential: Option<String>,
+    allow_private_http: bool,
+}
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum Protocol { Magpie, Openai, Gemini }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireImage { mime_type: String, data: String }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferencePair { three_view: WireImage, front: WireImage }
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Action { Idle, Walk, Petted, Lifted }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Candidate { id: String, frames: Vec<String> }
+
+#[derive(Default)]
+pub struct Native(Mutex<Session>);
+#[derive(Default)]
+struct Session {
+    profile: Option<Arc<Gateway>>,
+    active: Option<Active>,
+    pending: Option<Master>,
+    accepted: Option<Master>,
+    attempts: u32,
+    issued: HashSet<String>,
+    cancelled_early: VecDeque<String>,
+}
+struct Active { ticket: String, cancelled: bool }
+#[derive(Clone)]
+struct Master { id: String, frame: Arc<Vec<u8>> }
+
+impl Native {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Session>> {
+        self.0.lock().map_err(|_| "session-unavailable")
+    }
+    fn begin(&self, ticket: &str, required_master: Option<&str>) -> Result<(Arc<Gateway>, Option<Master>)> {
+        // Renderer supplies correlation only, not a URL, a filesystem path or a prompt.
+        if !valid_ticket(ticket) { return Err("invalid-ticket"); }
+        let mut state = self.lock()?;
+        if state.active.is_some() { return Err("busy"); }
+        if state.issued.contains(ticket) || state.cancelled_early.iter().any(|id| id == ticket) { return Err("cancelled"); }
+        if state.attempts >= REQUEST_CAP { return Err("session-limit"); }
+        let profile = state.profile.clone().ok_or("profile-missing")?;
+        let source = if let Some(id) = required_master {
+            if state.pending.is_some() { return Err("master-pending"); }
+            Some(state.accepted.as_ref().filter(|x| x.id == id).ok_or("master-not-confirmed")?.clone())
+        } else { state.pending = None; None };
+        state.attempts += 1;
+        state.issued.insert(ticket.to_owned());
+        state.active = Some(Active { ticket: ticket.to_owned(), cancelled: false });
+        Ok((profile, source))
+    }
+    fn complete<T>(&self, ticket: &str, outcome: Result<T>, apply: impl FnOnce(&mut Session, &T)) -> Result<T> {
+        let mut state = self.lock()?;
+        if state.active.as_ref().is_none_or(|a| a.ticket != ticket) { return Err("cancelled"); }
+        if state.active.take().is_some_and(|a| a.cancelled) { return Err("cancelled"); }
+        let value = outcome?;
+        apply(&mut state, &value);
+        Ok(value)
+    }
+}
+
+fn valid_ticket(ticket: &str) -> bool {
+    (16..=64).contains(&ticket.len()) && ticket.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+#[tauri::command]
+pub fn set_image_profile(state: State<'_, Native>, profile: ProfileInput) -> Result<()> {
+    let ProfileInput { protocol, api_root, model, credential, allow_private_http } = profile;
+    if api_root.len() > 2048 { return Err("profile-invalid"); }
+    let protocol = match protocol {
+        Protocol::Magpie => pet_gateway::Protocol::MagpieImageEditsJson,
+        Protocol::Openai => pet_gateway::Protocol::OpenAiImagesEdit,
+        Protocol::Gemini => pet_gateway::Protocol::GeminiGenerateContent,
+    };
+    let policy = if allow_private_http { TransportPolicy::AllowUnauthenticatedPrivateHttp }
+        else { TransportPolicy::HttpsOrLoopback };
+    let gateway = Gateway::new(&api_root, protocol, &model, credential.as_deref(), policy).map_err(classify)?;
+    let mut session = state.lock()?;
+    if session.active.is_some() { return Err("busy"); }
+    session.profile = Some(Arc::new(gateway));
+    session.pending = None;
+    session.accepted = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_image_profile(state: State<'_, Native>) -> Result<()> {
+    let mut session = state.lock()?;
+    if session.active.is_some() { return Err("busy"); }
+    session.profile = None;
+    session.accepted = None;
+    session.pending = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn abort_image_job(state: State<'_, Native>, ticket: String) -> Result<()> {
+    if !valid_ticket(&ticket) { return Err("invalid-ticket"); }
+    let mut session = state.lock()?;
+    if let Some(active) = &mut session.active {
+        if active.ticket == ticket { active.cancelled = true; return Ok(()); }
+    }
+    if session.pending.as_ref().is_some_and(|m| m.id == ticket) {
+        session.pending = None;
+    } else if !session.issued.contains(&ticket) {
+        if session.cancelled_early.len() == 48 { session.cancelled_early.pop_front(); }
+        session.cancelled_early.push_back(ticket);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn confirm_native_master(state: State<'_, Native>, candidate_id: String) -> Result<()> {
+    if candidate_id.len() > 64 { return Err("invalid-ticket"); }
+    let mut session = state.lock()?;
+    if session.active.is_some() { return Err("busy"); }
+    if session.pending.as_ref().is_none_or(|m| m.id != candidate_id) { return Err("candidate-stale"); }
+    session.accepted = session.pending.take();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn discard_native_master(state: State<'_, Native>, candidate_id: String) -> Result<()> {
+    if candidate_id.len() > 64 { return Err("invalid-ticket"); }
+    let mut session = state.lock()?;
+    if session.pending.as_ref().is_some_and(|m| m.id == candidate_id) {
+        session.pending = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn request_native_master(state: State<'_, Native>, ticket: String, refs: ReferencePair) -> Result<Candidate> {
+    let (gateway, _) = state.begin(&ticket, None)?;
+    let result = async {
+        let (three, front) = tauri::async_runtime::spawn_blocking(move || {
+            Ok::<_, &'static str>((normalize_input(refs.three_view)?, normalize_input(refs.front)?))
+        }).await.map_err(|_| "decode-error")??;
+        if state.lock()?.active.as_ref().is_some_and(|x| x.cancelled) { return Err("cancelled"); }
+        let refs = [ReferenceImage { media: ImageMedia::Png, bytes: &three }, ReferenceImage { media: ImageMedia::Png, bytes: &front }];
+        let generated = gateway.generate_reference_image(GenerateRequest { prompt: MASTER_PROMPT, references: &refs })
+            .await.map_err(classify)?;
+        let mut frames = tauri::async_runtime::spawn_blocking(move || frames(&generated.bytes, generated.media, false))
+            .await.map_err(|_| "decode-error")??;
+        let frame = Arc::new(frames.pop().ok_or("invalid-output")?);
+        Ok(Master { id: ticket.clone(), frame })
+    }.await;
+    let stored = state.complete(&ticket, result, |s, next| s.pending = Some(next.clone()))?;
+    Ok(Candidate { id: stored.id, frames: vec![STANDARD.encode(stored.frame.as_ref())] })
+}
+
+#[tauri::command]
+pub async fn request_native_action(state: State<'_, Native>, ticket: String, master_id: String, action: Action) -> Result<Candidate> {
+    let (gateway, master) = state.begin(&ticket, Some(&master_id))?;
+    let result = async {
+        let master = master.ok_or("master-not-confirmed")?;
+        if state.lock()?.active.as_ref().is_some_and(|x| x.cancelled) { return Err("cancelled"); }
+        let refs = [ReferenceImage { media: ImageMedia::Png, bytes: master.frame.as_ref() }];
+        let generated = gateway.generate_reference_image(GenerateRequest { prompt: action.prompt(), references: &refs })
+            .await.map_err(classify)?;
+        let frames = tauri::async_runtime::spawn_blocking(move || frames(&generated.bytes, generated.media, matches!(action, Action::Walk)))
+            .await.map_err(|_| "decode-error")??;
+        Ok(Candidate { id: ticket.clone(), frames: frames.iter().map(|f| STANDARD.encode(f)).collect() })
+    }.await;
+    state.complete(&ticket, result, |_, _| {})
+}
+
+const MASTER_PROMPT: &str = "The first image is a three-view reference and the second is the same pet's front view. Create exactly one standing full-body realistic desktop pet, preserve face, species, markings and proportions. No text, floor, shadow, decor or props. Transparent RGBA PNG, with padding on all sides.";
+impl Action {
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::Idle => "Use this exact confirmed pet as identity. One natural standing idle pose. Keep shape and markings, no shadows or floor. Full body, transparent RGBA PNG with padding.",
+            Self::Walk => "Use this exact confirmed pet as identity. Produce a transparent RGBA PNG sprite sheet of exactly two equal columns, one full-body side-facing pose centered in each half with clear padding. Alternate the raised paws for a loop; same scale and left-facing direction. No grid, caption, floor, shadow, or other objects.",
+            Self::Petted => "Use this exact confirmed pet as identity. One full-body pose when petted on the head, with visibly relaxed closed eyes. Transparent RGBA PNG with padding, no floor or shadow.",
+            Self::Lifted => "Use this exact confirmed pet as identity. One full-body pose while gently held up, paws dangling, no hands drawn and no floor or shadow. Transparent RGBA PNG with padding.",
+        }
+    }
+}
+fn classify(error: GatewayError) -> &'static str {
+    match error {
+        GatewayError::InvalidConfiguration | GatewayError::InvalidCredential => "profile-invalid",
+        GatewayError::InsecureTransport => "transport-insecure",
+        GatewayError::Timeout => "timeout-unknown",
+        GatewayError::Unreachable => "network",
+        GatewayError::Authentication(_) => "authentication",
+        GatewayError::RateLimited => "rate-limit",
+        GatewayError::MissingInlineImage | GatewayError::EndpointUnsupported(_) => "image-endpoint-unsupported",
+        GatewayError::InvalidReference | GatewayError::InvalidRequest => "image-input-invalid",
+        GatewayError::InvalidResponse | GatewayError::InvalidImage | GatewayError::ResponseTooLarge => "invalid-output",
+        GatewayError::RedirectRefused => "redirect-refused",
+        _ => "gateway-error",
+    }
+}
+
+fn format(media: ImageMedia) -> ImageFormat {
+    match media { ImageMedia::Png => ImageFormat::Png, ImageMedia::Jpeg => ImageFormat::Jpeg, ImageMedia::Webp => ImageFormat::WebP }
+}
+fn decode(bytes: &[u8], expected: ImageMedia) -> Result<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| "decode-error")?;
+    if reader.format() != Some(format(expected)) { return Err("decode-error"); }
+    let mut caps = Limits::default();
+    caps.max_image_width = Some(MAX_INPUT_SIDE);
+    caps.max_image_height = Some(MAX_INPUT_SIDE);
+    caps.max_alloc = Some(80 * 1024 * 1024);
+    reader.limits(caps);
+    let mut decoder = reader.into_decoder().map_err(|_| "decode-error")?;
+    let (w,h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_INPUT_PIXELS { return Err("input-too-large"); }
+    let orientation = decoder.orientation().map_err(|_| "decode-error")?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| "decode-error")?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+fn normalize_input(image: WireImage) -> Result<Vec<u8>> {
+    let format = match image.mime_type.as_str() {
+        "image/png" => ImageMedia::Png, "image/jpeg" => ImageMedia::Jpeg, "image/webp" => ImageMedia::Webp,
+        _ => return Err("image-input-invalid"),
+    };
+    if image.data.is_empty() || image.data.len() > MAX_REFERENCE.div_ceil(3) * 4 { return Err("input-too-large"); }
+    let bytes = STANDARD.decode(image.data).map_err(|_| "image-input-invalid")?;
+    if bytes.len() > MAX_REFERENCE { return Err("input-too-large"); }
+    // Decode and re-encode before network. Removes EXIF/GPS, ICC, comments and file names.
+    let scaled = decode(&bytes, format)?.thumbnail(1536, 1536).to_rgba8();
+    png(scaled)
+}
+fn png(image: RgbaImage) -> Result<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image).write_to(&mut out, ImageFormat::Png).map_err(|_| "encode-error")?;
+    Ok(out.into_inner())
+}
+fn frames(bytes: &[u8], media: ImageMedia, walk: bool) -> Result<Vec<Vec<u8>>> {
+    let pixels = decode(bytes, media)?.to_rgba8();
+    if walk {
+        let w = pixels.width();
+        let h = pixels.height();
+        if w < 32 || w % 2 != 0 || h < 16 { return Err("walk-panels-invalid"); }
+        // Verify a fully transparent center seam so a single crossing silhouette is never split.
+        let seam = w / 2;
+        if (0..h).any(|y| pixels.get_pixel(seam - 1, y)[3] != 0 || pixels.get_pixel(seam, y)[3] != 0) {
+            return Err("walk-panels-invalid");
+        }
+        let a = crop_subject(imageops::crop_imm(&pixels, 0, 0, seam, h).to_image())?;
+        let b = crop_subject(imageops::crop_imm(&pixels, seam, 0, seam, h).to_image())?;
+        // Shared scale and ground anchor avoid frame-by-frame growth or jumping.
+        let max_side = a.width().max(a.height()).max(b.width()).max(b.height());
+        let a = png(place_frame(a, max_side))?;
+        let b = png(place_frame(b, max_side))?;
+        if a == b { return Err("walk-panels-identical"); }
+        Ok(vec![a, b])
+    } else {
+        let subject = crop_subject(pixels)?;
+        let max_side = subject.width().max(subject.height());
+        Ok(vec![png(place_frame(subject, max_side))?])
+    }
+}
+fn crop_subject(mut pixels: RgbaImage) -> Result<RgbaImage> {
+    let (width, height) = pixels.dimensions();
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    let (mut transparent, mut visible) = (0, 0);
+    for (x,y,p) in pixels.enumerate_pixels_mut() {
+        let alpha = p[3];
+        if alpha == 0 { transparent += 1; p.0 = [0; 4]; }
+        if alpha > 0 { left = left.min(x); top = top.min(y); right = right.max(x); bottom = bottom.max(y); }
+        if alpha >= 128 { visible += 1; }
+    }
+    if visible < 16 || left >= right || top >= bottom { return Err("subject-empty"); }
+    if transparent < 16 || left == 0 || right + 1 == width || top == 0 || bottom + 1 == height {
+        return Err("transparent-padding-required");
+    }
+    Ok(imageops::crop_imm(&pixels, left, top, right - left + 1, bottom - top + 1).to_image())
+}
+fn place_frame(crop: RgbaImage, shared_max_side: u32) -> RgbaImage {
+    let width = (crop.width() * 464 / shared_max_side).max(1);
+    let height = (crop.height() * 464 / shared_max_side).max(1);
+    let resized = imageops::resize(&crop, width, height, imageops::FilterType::Lanczos3);
+    let mut canvas = RgbaImage::new(FRAME_SIDE, FRAME_SIDE);
+    let x = i64::from((FRAME_SIDE - resized.width()) / 2);
+    let y = i64::from(FRAME_SIDE - 12 - resized.height());
+    // Copy onto a transparent canvas; do not infer foreground/background or hallucinate alpha.
+    imageops::replace(&mut canvas, &resized, x, y);
+    canvas
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn patch(w: u32, h: u32, left: u32, top: u32) -> RgbaImage {
+        let mut canvas = RgbaImage::new(w, h);
+        for y in top..top + 8 {
+            for x in left..left + 10 { canvas.put_pixel(x, y, Rgba([180, 90, 60, 255])); }
+        }
+        canvas
+    }
+
+    #[test]
+    fn normalize_aligns_on_transparent_canvas_without_fabricating_alpha() {
+        let p = patch(32, 32, 8, 8);
+        let b = frames(&png(p).unwrap(), ImageMedia::Png, false).unwrap();
+        let image = decode(&b[0], ImageMedia::Png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (512, 512));
+        assert_eq!(image.get_pixel(0, 0).0, [0; 4]);
+        assert!(image.enumerate_pixels().any(|(x,y,p)| (220..=290).contains(&x) && y == 499 && p[3] > 128));
+    }
+
+    #[test]
+    fn invalid_or_opaque_images_are_not_assets() {
+        let flat = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
+        assert_eq!(frames(&png(flat).unwrap(), ImageMedia::Png, false), Err("transparent-padding-required"));
+        assert_eq!(frames(&[1,2], ImageMedia::Png, false), Err("decode-error"));
+        let empty = RgbaImage::new(32, 32);
+        assert_eq!(frames(&png(empty).unwrap(), ImageMedia::Png, false), Err("subject-empty"));
+    }
+
+    #[test]
+    fn walking_requires_two_distinct_sprite_panels() {
+        let mut two = patch(64, 32, 8, 8);
+        for y in 8..18 {
+            for x in 40..56 { two.put_pixel(x, y, Rgba([180, 90, 60, 255])); }
+        }
+        let b = frames(&png(two.clone()).unwrap(), ImageMedia::Png, true).unwrap();
+        assert_ne!(b[0], b[1]);
+        two.put_pixel(31, 12, Rgba([80, 90, 60, 255]));
+        assert_eq!(frames(&png(two).unwrap(), ImageMedia::Png, true), Err("walk-panels-invalid"));
+    }
+
+    #[test]
+    fn profile_cannot_send_action_without_native_approval_and_never_uses_stale_result() {
+        let native = Native::default();
+        let client = Gateway::new("http://127.0.0.1:8080/v1", pet_gateway::Protocol::OpenAiImagesEdit,
+            "synthetic-only", None, TransportPolicy::HttpsOrLoopback).unwrap();
+        native.lock().unwrap().profile = Some(Arc::new(client));
+        let id = "synthetic-master-0001";
+        assert!(matches!(native.begin("synthetic-action-0001", Some(id)), Err("master-not-confirmed")));
+        native.begin(id, None).unwrap();
+        native.lock().unwrap().active.as_mut().unwrap().cancelled = true;
+        assert!(matches!(native.complete(id, Ok(()), |_, _| panic!("cancelled cannot apply")), Err("cancelled")));
+        assert!(native.lock().unwrap().active.is_none());
+        assert_eq!(native.lock().unwrap().attempts, 1);
+    }
+}
