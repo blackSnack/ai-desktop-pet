@@ -49,24 +49,18 @@ jobs:
           rustc --version
           node --version
           node --test scripts/windows-release.test.mjs
-          if (Test-Path package-lock.json) { npm ci --no-audit --no-fund }
-          else { npm install --no-audit --no-fund }
+          npm ci --no-audit --no-fund
           npm run lint
           npm test
           & '.\node_modules\.bin\playwright.cmd' install chromium
           npm run test:ui
           if (Test-Path crates/pet-gateway/Cargo.toml) {
-            cargo test --manifest-path crates/pet-gateway/Cargo.toml
+            cargo test --locked --manifest-path crates/pet-gateway/Cargo.toml
           }
-          if (Test-Path src-tauri/Cargo.lock) { cargo test --locked --manifest-path src-tauri/Cargo.toml }
-          else { cargo test --manifest-path src-tauri/Cargo.toml }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
           $config = Join-Path $env:RUNNER_TEMP 'pet-preview.json'
           node scripts/windows-release.mjs config preview $config
-          if (Test-Path src-tauri/Cargo.lock) {
-            npm run tauri -- build --ci --bundles nsis --config $config -- --locked
-          } else {
-            npm run tauri -- build --ci --bundles nsis --config $config
-          }
+          npm run tauri -- build --ci --bundles nsis --config $config -- --locked
           $artifact = Join-Path $env:RUNNER_TEMP 'pet-preview'
           node scripts/windows-release.mjs stage preview $artifact
           New-Item -ItemType Directory -Force (Join-Path $artifact 'lockfile-candidates') | Out-Null
