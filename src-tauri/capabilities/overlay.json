@@ -1,0 +1,11 @@
+{
+  "identifier": "pet-overlay",
+  "description": "The dedicated pet overlay may receive its local follow-state events.",
+  "windows": [
+    "pet-overlay"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
