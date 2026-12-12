@@ -15,8 +15,11 @@ $identifier = 'io.github.blacksnack.pet-update-ci'
 $env:CARGO_TARGET_DIR = Join-Path $root 'target'
 $env:CARGO_NET_OFFLINE = 'true'
 $env:PET_SIGNED_UPDATER = '1'
-$env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $root 'webview'
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=39221 --disable-background-networking --disable-component-update'
+Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER, Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, Env:WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER -ErrorAction SilentlyContinue
+$baseConfig = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+$window = $baseConfig.app.windows[0]
+$window | Add-Member -Force NoteProperty dataDirectory (Join-Path $root 'webview')
+$window | Add-Member -Force NoteProperty additionalBrowserArgs '--remote-debugging-address=127.0.0.1 --remote-debugging-port=39221 --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI'
 $cli = (Resolve-Path './node_modules/.bin/tauri.cmd').Path
 $source = (Resolve-Path 'src-tauri/src/updater.rs').Path
 $original = [IO.File]::ReadAllText($source)
@@ -36,6 +39,7 @@ function Build-Package([string]$Version, [string]$Name) {
         identifier = $identifier
         version = $Version
         bundle = @{ active = $true; targets = @('nsis'); createUpdaterArtifacts = $false }
+        app = @{ windows = @($window) }
         plugins = @{ updater = @{
             pubkey = (Get-Content "$root/test.key.pub" -Raw).Trim()
             endpoints = @($feed)
