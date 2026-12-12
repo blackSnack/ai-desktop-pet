@@ -51,7 +51,10 @@ jobs:
           node --test scripts/windows-release.test.mjs
           if (Test-Path package-lock.json) { npm ci --no-audit --no-fund }
           else { npm install --no-audit --no-fund }
+          npm run lint
           npm test
+          & '.\node_modules\.bin\playwright.cmd' install chromium
+          npm run test:ui
           if (Test-Path crates/pet-gateway/Cargo.toml) {
             cargo test --manifest-path crates/pet-gateway/Cargo.toml
           }

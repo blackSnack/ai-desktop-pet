@@ -1,3 +1,7 @@
+import type { UiButton, UiDialog } from "./ui/components.ts";
+import { connectDialogFocus } from "./ui/focus.ts";
+import { promptPreview } from "./ui/prompt-preview.ts";
+import { showStatus } from "./ui/status.ts";
 import type { ActionAssets, ActionClip } from "./runtime.ts";
 import { Wizard, requiredActions, referenceSlots } from "./wizard.ts";
 import type { ActionId, JobStatus, ReferenceImage, ReferenceSlot, WizardBridge } from "./wizard.ts";
@@ -18,7 +22,9 @@ function make<K extends keyof HTMLElementTagNameMap>(tag: K, value?: string) {
   return node;
 }
 function button(label: string, handler: () => void) {
-  const node = make("button", label);
+  const node = document.createElement("wa-button") as UiButton;
+  node.textContent = label;
+  node.setAttribute("size", "small");
   node.type = "button";
   node.addEventListener("click", handler);
   return node;
@@ -30,20 +36,21 @@ function imageState(img: HTMLImageElement, src?: string) {
   } else img.removeAttribute("src");
 }
 
-export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAssets, ActionId>, kind: WizardBridge["kind"], version?: string) => void) {
-  const dialog = byId<HTMLDialogElement>("wizard");
+export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAssets, ActionId>, kind: WizardBridge["kind"], version?: string) => void, nativeWindow: boolean) {
+  const dialog = byId<UiDialog>("wizard");
   const wizard = new Wizard(bridge);
   const disposers = new Set<WizardBridge>([bridge]);
   let trialUrls = new Set<string>();
-  const generate = byId<HTMLButtonElement>("master-generate");
-  const accept = byId<HTMLButtonElement>("master-accept");
-  const discard = byId<HTMLButtonElement>("master-discard");
+  const generate = byId<UiButton>("master-generate");
+  const accept = byId<UiButton>("master-accept");
+  const discard = byId<UiButton>("master-discard");
   const masterStatus = byId("master-status");
   const masterPreview = byId<HTMLImageElement>("master-preview");
   const actionList = byId("action-list");
-  const publish = byId<HTMLButtonElement>("wizard-publish");
+  byId("master-prompt").textContent = promptPreview.master;
+  const publish = byId<UiButton>("wizard-publish");
   const saveStatus = byId("wizard-save-status");
-  const cancel = byId<HTMLButtonElement>("wizard-cancel-job");
+  const cancel = byId<UiButton>("wizard-cancel-job");
   const refs = {
     threeView: {
       input: byId<HTMLInputElement>("ref-threeView"), image: byId<HTMLImageElement>("preview-threeView"),
@@ -60,17 +67,24 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
   const cards = Object.fromEntries(requiredActions.map(id => {
     const row = make("section");
     const title = make("h3", actionTitles[id]);
-    const status = make("output");
+    const status = document.createElement("wa-callout");
+    const description = make("details");
+    const prompt = make("pre", promptPreview[id]);
+    prompt.className = "wizard-prompt"; prompt.lang = "en";
+    description.append(make("summary", "查看系统提示词（可选）"), prompt);
     status.setAttribute("aria-live", "polite");
     const img = make("img"); img.alt = actionTitles[id] + "候选";
     const g = button("加载演示", () => void wizard.generateAction(id));
     const a = button("确认", () => wizard.acceptAction(id));
     const play = button("播放", () => playAction(id));
-    for (const b of [g, a, play]) b.setAttribute("aria-label", actionTitles[id] + b.textContent);
-    row.append(title, img, status, g, a, play);
+    g.setAttribute("variant", "brand");
+    for (const b of [g, a, play]) b.textContent = actionTitles[id] + "：" + b.textContent;
+    const controls = make("div"); controls.className = "wizard-controls";
+    controls.append(g,a,play);
+    row.append(title, description, img, status, controls);
     actionList.append(row);
     return [id, { img, g, a, status, play }];
-  })) as Record<ActionId, { img: HTMLImageElement; g: HTMLButtonElement; a: HTMLButtonElement; status: HTMLOutputElement; play: HTMLButtonElement }>;
+  })) as Record<ActionId, { img: HTMLImageElement; g: UiButton; a: UiButton; status: HTMLElement; play: UiButton }>;
 
   function stopPlayback() {
     if (!playing) return;
@@ -100,7 +114,7 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
     row.input.value = "";
     if (!file) return;
     row.pending = true;
-    row.status.textContent = "正在本地检查图片";
+    showStatus(row.status, "正在本地检查图片");
     update();
     try {
       if (!inputTypes.includes(file.type) || file.size === 0 || file.size > maxBytes) {
@@ -119,12 +133,12 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
       revoke.set(slot, previewSrc);
       wizard.setReference(slot, ref);
       if (previous) URL.revokeObjectURL(previous);
-      row.status.textContent = file.name;
+      showStatus(row.status, file.name, "success");
     } catch (error) {
       if (row.change === ownChange) {
         const message = error instanceof Error && (error.message.startsWith("请选择") || error.message.startsWith("图像解码"))
           ? error.message : "图片无法解码";
-        row.status.textContent = message + "；已有素材未更改";
+        showStatus(row.status, message + "；已有素材未更改", "warning");
       }
     } finally {
       if (row.change === ownChange) { row.pending = false; update(); }
@@ -135,37 +149,37 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
   accept.addEventListener("click", () => wizard.acceptMaster());
   discard.addEventListener("click", () => wizard.discardMasterPreview());
   cancel.addEventListener("click", () => wizard.cancel());
+  const focus = connectDialogFocus({ dialog, trigger: byId<UiButton>("open-wizard"),
+    initialTarget: () => nativeWindow ? byId("profile-root") : refs.threeView.input, onClose: stopPlayback });
   publish.addEventListener("click", async () => {
     if (!wizard.snapshot().canPublish) return;
-    saveStatus.textContent = "";
+    showStatus(saveStatus, "");
     try {
       const result = await wizard.publishCurrent();
       if (!result) return;
       trialUrls = new Set(Object.values(result.clips).flatMap(clip => [...clip.frames]));
       apply(result.clips, result.kind, result.version);
       update();
-      dialog.close();
+      focus.close();
     } catch (error) {
-      saveStatus.textContent = error instanceof Error ? error.message : "未保存，保留原素材";
+      showStatus(saveStatus, error instanceof Error ? error.message : "未保存，保留原素材", "danger");
     }
   });
-  byId("open-wizard").addEventListener("click", () => dialog.showModal());
-  byId("wizard-close").addEventListener("click", () => dialog.close());
+  byId("wizard-close").addEventListener("click", focus.close);
   function reset(next?: WizardBridge) {
     for (const slot of referenceSlots) {
       refs[slot].change += 1;
       refs[slot].pending = false;
-      refs[slot].status.textContent = "未选择";
+      showStatus(refs[slot].status, "未选择");
       refs[slot].input.value = "";
     }
-    saveStatus.textContent = "";
+    showStatus(saveStatus, "");
     if (next) { disposers.add(next); wizard.use(next); }
     else wizard.clear();
     for (const url of revoke.values()) URL.revokeObjectURL(url);
     revoke = new Map();
   }
   byId("wizard-reset").addEventListener("click", () => { if (!wizard.snapshot().busy) reset(); });
-  dialog.addEventListener("close", stopPlayback);
   wizard.onChange(() => { stopPlayback(); update(); });
   function update() {
     const { refs: selected, master, actions, busy, canCancel, canPublish, identityVersion, kind } = wizard.snapshot();
@@ -178,23 +192,24 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
     accept.disabled = !!busy || picking || master.status !== "review";
     discard.hidden = !master.candidate;
     discard.disabled = !!busy || picking;
-    masterStatus.textContent = (master.error ?? states[master.status]) + (master.accepted ? " · 已锁定母版 #" + identityVersion : "");
+    showStatus(masterStatus, (master.error ?? states[master.status]) + (master.accepted ? " · 已锁定母版 #" + identityVersion : ""),
+      master.error || master.status === "quality" ? "warning" : master.status === "accepted" ? "success" : "neutral");
     imageState(masterPreview, (master.candidate ?? master.accepted)?.previewSrc);
     const allowed = !!master.accepted && !master.candidate && !picking;
     cancel.hidden = !canCancel;
     publish.disabled = !canPublish || !allowed;
     publish.textContent = busy === "publish" ? "正在保存" : demo ? "装到窗口试播" : "保存并装载";
-    byId<HTMLButtonElement>("wizard-reset").disabled = !!busy;
+    byId<UiButton>("wizard-reset").disabled = !!busy;
     for (const slot of referenceSlots) refs[slot].input.disabled = busy === "publish";
     for (const id of requiredActions) {
       const row = actions[id], card = cards[id];
       const clip = (row.candidate ?? row.accepted)?.clip;
-      card.status.textContent = (row.error ?? states[row.status]) + (row.accepted && row.status !== "accepted" ? " · 保留上次确认" : "")
-        + (clip ? " · 母版 #" + identityVersion : "");
+      showStatus(card.status, (row.error ?? states[row.status]) + (row.accepted && row.status !== "accepted" ? " · 保留上次确认" : "")
+        + (clip ? " · 母版 #" + identityVersion : ""),
+        row.error || row.status === "quality" ? "warning" : row.status === "accepted" ? "success" : "neutral");
       card.g.disabled = !allowed || !!busy;
       const again = row.status !== "empty" && row.status !== "running";
-      card.g.textContent = demo ? (again ? "重试演示" : "加载演示") : (again ? "重试生成" : "生成动作");
-      card.g.setAttribute("aria-label", actionTitles[id] + card.g.textContent);
+      card.g.textContent = actionTitles[id] + "：" + (demo ? (again ? "重试演示" : "加载演示") : (again ? "重试生成" : "生成动作"));
       card.a.disabled = !allowed || !!busy || row.status !== "review";
       card.play.disabled = !clip || clip.frames.length < 2;
       if (playing?.id !== id) imageState(card.img, clip?.frames[0]);

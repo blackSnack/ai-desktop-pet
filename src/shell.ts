@@ -1,7 +1,11 @@
+import { mountDesktopUpdater } from "./updater.ts";
+import "./ui/components.ts";
+import type { UiButton, UiCheck, UiInput, UiSelect } from "./ui/components.ts";
+import { chosenImageModel, usesCustomModel } from "./ui/model-choice.ts";
+import { showStatus } from "./ui/status.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Runtime } from "./runtime.ts";
-import { mountDesktopUpdater } from "./updater.ts";
 import type { ActionAssets, Point, Pose } from "./runtime.ts";
 import { createDemoBridge } from "./wizard-demo.ts";
 import { mountWizard } from "./wizard-ui.ts";
@@ -98,15 +102,30 @@ const authoring = mountWizard(demo, (clips, kind, version) => {
   releaseSaved = undefined;
   activateScene(clips, kind === "gateway" && version ? "AI 桌宠 · 已保存宠物" : "AI 桌宠 · 合成演示素材");
   old?.();
-});
+}, inTauri);
 function profileField<T extends HTMLElement>(id: string) { return document.getElementById(id) as T; }
 const mode = profileField("wizard-mode");
 const form = profileField<HTMLFormElement>("image-profile");
-const setProfile = profileField<HTMLButtonElement>("profile-apply");
-const enableDemo = profileField<HTMLButtonElement>("profile-demo");
+const setProfile = profileField<UiButton>("profile-apply");
+const enableDemo = profileField<UiButton>("profile-demo");
 const profileStatus = profileField("profile-status");
-const credential = profileField<HTMLInputElement>("profile-key");
-const loadButton = profileField<HTMLButtonElement>("wizard-load-package");
+const credential = profileField<UiInput>("profile-key");
+const protocolControl = profileField<UiSelect>("profile-protocol");
+const modelChoice = profileField<UiSelect>("profile-model-choice");
+const customModel = profileField<UiInput>("profile-model");
+function updateModelControls() {
+  const isMagpie = protocolControl.value === "magpie";
+  modelChoice.hidden = !isMagpie;
+  modelChoice.disabled = !isMagpie;
+  const manual = usesCustomModel(protocolControl.value, modelChoice.value);
+  customModel.hidden = !manual;
+  customModel.disabled = !manual;
+  customModel.required = manual;
+}
+protocolControl.addEventListener("change", updateModelControls);
+modelChoice.addEventListener("change", updateModelControls);
+updateModelControls();
+const loadButton = profileField<UiButton>("wizard-load-package");
 const saveStatus = profileField("wizard-save-status");
 let loadingPackage = false;
 if (!inTauri) loadButton.disabled = true;
@@ -119,7 +138,7 @@ async function loadPackage(explicit: boolean) {
     const saved = await readNativePackage(invoke);
     if (scene !== sceneRevision) { saved?.release(); return; }
     if (!saved) {
-      if (explicit) saveStatus.textContent = "还没有本地保存的宠物";
+      if (explicit) showStatus(saveStatus, "还没有本地保存的宠物");
       return;
     }
     const previous = releaseSaved;
@@ -127,9 +146,9 @@ async function loadPackage(explicit: boolean) {
     releaseSaved = saved.release;
     previous?.();
     authoring.releaseTrial();
-    saveStatus.textContent = saved.restoredPrevious ? "最新包未通过校验，已装载上一版" : "已从本地装载";
+    showStatus(saveStatus, saved.restoredPrevious ? "最新包未通过校验，已装载上一版" : "已从本地装载", saved.restoredPrevious ? "warning" : "success");
   } catch (error) {
-    saveStatus.textContent = error instanceof Error ? error.message : "读取失败，未替换当前宠物";
+    showStatus(saveStatus, error instanceof Error ? error.message : "读取失败，未替换当前宠物", "warning");
   } finally { loadingPackage = false; loadButton.disabled = false; }
 }
 loadButton.addEventListener("click", () => void loadPackage(true));
@@ -138,30 +157,30 @@ let changingProfile = false;
 if (!inTauri) {
   setProfile.disabled = true;
   enableDemo.disabled = true;
-  profileStatus.textContent = "浏览器预览仅支持演示；使用原生应用连接网关";
+  showStatus(profileStatus, "浏览器预览仅支持演示；使用原生应用连接网关");
 }
 form.addEventListener("submit", async event => {
   event.preventDefault();
   if (!inTauri || changingProfile || authoring.busy()) return;
-  if (!profileField<HTMLInputElement>("profile-consent").checked) return;
-  const protocol = profileField<HTMLSelectElement>("profile-protocol").value;
+  if (!profileField<UiCheck>("profile-consent").checked) return;
+  const protocol = protocolControl.value;
   if (protocol !== "magpie" && protocol !== "openai" && protocol !== "gemini") return;
   const profile: SessionProfile = {
     protocol,
-    apiRoot: profileField<HTMLInputElement>("profile-root").value.trim(),
-    model: profileField<HTMLInputElement>("profile-model").value.trim(),
+    apiRoot: profileField<UiInput>("profile-root").value.trim(),
+    model: chosenImageModel(protocol, modelChoice.value, customModel.value),
     credential: credential.value || null,
-    allowPrivateHttp: profileField<HTMLInputElement>("profile-http").checked
+    allowPrivateHttp: profileField<UiCheck>("profile-http").checked
   };
   credential.value = "";
   changingProfile = true;
   try {
     await applyNativeProfile(invoke, profile);
     authoring.switchBridge(nativeImageBridge(invoke));
-    profileStatus.textContent = "已应用；还没测试连接或生成";
-    mode.textContent = "网关模式：点生成时才发送所选图片或已确认母版。取消只停止采用结果，上游仍可能执行或扣费。确认全部动作后，可保存到本机并在离线时重开。";
+    showStatus(profileStatus, "已应用；还没测试连接或生成", "success");
+    showStatus(mode, "网关模式：点生成时才发送所选图片或已确认母版。取消只停止采用结果，上游仍可能执行或扣费。确认全部动作后，可保存到本机并在离线时重开。");
   } catch (error) {
-    profileStatus.textContent = error instanceof Error ? error.message : "无法应用设置";
+    showStatus(profileStatus, error instanceof Error ? error.message : "无法应用设置", "danger");
   } finally { profile.credential = null; changingProfile = false; }
 });
 enableDemo.addEventListener("click", async () => {
@@ -171,10 +190,10 @@ enableDemo.addEventListener("click", async () => {
   try {
     await clearNativeProfile(invoke);
     authoring.switchBridge(demo);
-    profileStatus.textContent = "已清除会话网关";
-    mode.textContent = "演示模式：候选和动作是内置素材，不调用网关；试播不保存到磁盘。";
+    showStatus(profileStatus, "已清除会话网关");
+    showStatus(mode, "演示模式：候选和动作是内置素材，不调用网关；试播不保存到磁盘。");
   } catch (error) {
-    profileStatus.textContent = error instanceof Error ? error.message : "无法清除设置";
+    showStatus(profileStatus, error instanceof Error ? error.message : "无法清除设置", "danger");
   } finally { changingProfile = false; }
 });
 mountDesktopUpdater(inTauri ? invoke : undefined, () => loadingPackage || changingProfile || authoring.busy());

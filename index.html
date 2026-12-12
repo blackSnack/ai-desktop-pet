@@ -1,70 +1,92 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="wa-dark">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI 桌宠</title><link rel="stylesheet" href="/src/shell.css"></head>
 <body>
   <main>
-    <header><span id="scene-label">AI 桌宠 · 合成演示素材</span><button id="open-wizard" type="button">创角</button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="open-updates" type="button" aria-haspopup="dialog">更新</button><button id="close" type="button" aria-label="退出">×</button></header>
+    <header><span id="scene-label">AI 桌宠 · 合成演示素材</span><wa-button id="open-wizard" type="button" size="small" variant="brand">创角</wa-button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="open-updates" type="button" aria-haspopup="dialog">更新</button><button id="close" type="button" aria-label="退出">×</button></header>
     <canvas id="stage" aria-label="宠物动作区域"></canvas>
     <footer><output id="pose" role="status">待机</output><span>点击摸头 · 按住拖拽</span></footer>
   </main>
-  <dialog id="wizard" aria-labelledby="wizard-title">
-    <article>
-      <h2 id="wizard-title">创角引导</h2>
-      <p id="wizard-mode" class="wizard-note" role="status">演示模式：候选和动作是内置素材，不会调用网关。试播只在本次会话，不保存到磁盘。</p>
-      <details>
-        <summary>设置 MAGPIE 或自定义网关</summary>
-        <form id="image-profile">
-          <label for="profile-protocol">图像协议</label>
-          <select id="profile-protocol"><option value="magpie" selected>MAGPIE 图片编辑（JSON）</option><option value="openai">OpenAI 兼容图片编辑</option><option value="gemini">Gemini 原生图片输出</option></select>
-          <label for="profile-root">网关 API 基址（含版本段或代理前缀）</label>
-          <input id="profile-root" required maxlength="2048" placeholder="http://127.0.0.1:8080/v1" type="url">
-          <label for="profile-model">图像模型标识</label>
-          <input id="profile-model" required maxlength="128" spellcheck="false" value="gflow/nano3">
-          <small>MAGPIE 默认候选；请按实际网关中的模型标识修正。</small>
-          <label for="profile-key">临时凭据（如网关需要）</label>
-          <input id="profile-key" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
-          <label class="wizard-check"><input id="profile-http" type="checkbox">允许对此私有 IP 明文 HTTP 发送所选图片（不发送凭据）</label>
-          <label class="wizard-check"><input id="profile-consent" type="checkbox" required>我知道点“生成”会将预览的图片发给此网关，而且可能计费</label>
-          <button type="submit" id="profile-apply">应用到本次会话</button>
-          <button type="button" id="profile-demo">清除网关，回到演示</button>
-          <output id="profile-status" aria-live="polite"></output>
-        </form>
-      </details>
-      <h3>1. 选择两张参考图</h3>
+
+  <wa-dialog id="wizard" label="创角引导">
+    <wa-callout variant="neutral" id="wizard-mode" role="status" aria-live="polite">演示模式：候选和动作是内置素材，不会调用网关。试播只在本次会话，不保存到磁盘。</wa-callout>
+    <section class="wizard-step" aria-labelledby="step-profile">
+      <h2 id="step-profile">1. 设置网关与模型</h2>
+      <form id="image-profile">
+        <wa-select id="profile-protocol" label="图像协议" value="magpie" size="small">
+          <wa-option value="magpie">MAGPIE 图片编辑（JSON）</wa-option>
+          <wa-option value="openai">OpenAI 兼容图片编辑</wa-option>
+          <wa-option value="gemini">Gemini 原生图片输出</wa-option>
+        </wa-select>
+        <wa-input id="profile-root" required maxlength="2048" placeholder="http://127.0.0.1:8080/v1" type="url" size="small"
+                  label="网关 API 基址" hint="包含版本段或代理前缀。应用设置不会发请求。"></wa-input>
+        <wa-select id="profile-model-choice" label="MAGPIE 模型" value="suggested" size="small">
+          <wa-option value="suggested">gflow/nano3（建议值，未检测）</wa-option>
+          <wa-option value="manual">自定义模型标识</wa-option>
+        </wa-select>
+        <wa-input id="profile-model" maxlength="128" spellcheck="false" label="自定义图像模型标识" hidden disabled size="small"></wa-input>
+        <wa-input id="profile-key" type="password" maxlength="4096" autocomplete="off" spellcheck="false" size="small"
+                  label="临时凭据（如网关需要）"></wa-input>
+        <wa-checkbox id="profile-http">允许对此私有 IP 明文 HTTP 发送所选图片（不发送凭据）</wa-checkbox>
+        <wa-checkbox id="profile-consent" required>我知道点“生成”会将预览的图片发给此网关，而且可能计费</wa-checkbox>
+        <div class="wizard-controls">
+          <wa-button type="submit" id="profile-apply" variant="brand">应用到本次会话</wa-button>
+          <wa-button type="button" id="profile-demo" appearance="outlined">回到演示</wa-button>
+        </div>
+        <wa-callout variant="neutral" aria-live="polite" id="profile-status" hidden></wa-callout>
+      </form>
+    </section>
+
+    <section class="wizard-step" aria-labelledby="step-refs">
+      <h2 id="step-refs">2. 选择两张参考图</h2>
       <div class="wizard-grid">
         <section>
           <label for="ref-threeView">三视图拼图</label>
-          <input id="ref-threeView" type="file" accept="image/png,image/jpeg,image/webp">
+          <input id="ref-threeView" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="detail-threeView">
           <img id="preview-threeView" alt="三视图拼图预览" hidden>
-          <output id="detail-threeView" aria-live="polite">未选择</output>
+          <wa-callout id="detail-threeView" variant="neutral" aria-live="polite">未选择</wa-callout>
         </section>
         <section>
           <label for="ref-front">独立正视图</label>
-          <input id="ref-front" type="file" accept="image/png,image/jpeg,image/webp">
+          <input id="ref-front" type="file" accept="image/png,image/jpeg,image/webp" aria-describedby="detail-front">
           <img id="preview-front" alt="独立正视图预览" hidden>
-          <output id="detail-front" aria-live="polite">未选择</output>
+          <wa-callout id="detail-front" variant="neutral" aria-live="polite">未选择</wa-callout>
         </section>
       </div>
-      <h3>2. 预览并确认母版</h3>
-      <section>
-        <img id="master-preview" alt="母版候选预览" hidden>
-        <output id="master-status" aria-live="polite">待处理</output>
-        <button id="master-generate" type="button">加载母版演示</button>
-        <button id="master-accept" type="button">确认母版</button>
-        <button id="master-discard" type="button" hidden>丢弃候选</button>
-      </section>
-      <h3>3. 逐项预览、重试和确认动作</h3>
-      <div id="action-list" class="wizard-grid"></div>
-      <div class="wizard-actions">
-        <button id="wizard-publish" type="button">装到窗口试播</button>
-        <button id="wizard-cancel-job" type="button" hidden>取消当前操作</button>
-        <button id="wizard-reset" type="button">清空本次创角</button>
-        <button id="wizard-load-package" type="button">读取上次保存</button>
-        <button id="wizard-close" type="button">关闭</button>
+    </section>
+
+    <section class="wizard-step" aria-labelledby="step-master">
+      <h2 id="step-master">3. 生成并确认母版</h2>
+      <details>
+        <summary>查看系统提示词（可选）</summary>
+        <p>不需要手写。下方只读预览展示系统实际使用的默认英语提示词。</p>
+        <pre id="master-prompt" class="wizard-prompt" lang="en"></pre>
+      </details>
+      <img id="master-preview" alt="母版候选预览" hidden>
+      <wa-callout id="master-status" variant="neutral" aria-live="polite">待处理</wa-callout>
+      <div class="wizard-controls">
+        <wa-button id="master-generate" type="button" variant="brand">加载母版演示</wa-button>
+        <wa-button id="master-accept" type="button">确认母版</wa-button>
+        <wa-button id="master-discard" type="button" appearance="plain" hidden>丢弃候选</wa-button>
       </div>
-      <output id="wizard-save-status" aria-live="polite"></output>
-    </article>
-  </dialog>
+    </section>
+
+    <section class="wizard-step" aria-labelledby="step-actions">
+      <h2 id="step-actions">4. 逐项预览、重试和确认动作</h2>
+      <div id="action-list" class="wizard-grid"></div>
+    </section>
+    <section class="wizard-step" aria-labelledby="step-launch">
+      <h2 id="step-launch">5. 装载到桌面</h2>
+      <div class="wizard-controls">
+        <wa-button id="wizard-publish" type="button" variant="brand">装到窗口试播</wa-button>
+        <wa-button id="wizard-load-package" type="button">读取上次保存</wa-button>
+        <wa-button id="wizard-cancel-job" type="button" hidden>取消当前操作</wa-button>
+        <wa-button id="wizard-reset" type="button" appearance="outlined">清空本次创角</wa-button>
+      </div>
+      <wa-callout id="wizard-save-status" variant="neutral" aria-live="polite" hidden></wa-callout>
+    </section>
+    <wa-button slot="footer" id="wizard-close" type="button">关闭</wa-button>
+  </wa-dialog>
   <dialog id="updates-panel" aria-labelledby="updates-title">
     <article>
       <h2 id="updates-title">版本与更新</h2>
