@@ -1,0 +1,78 @@
+name: Windows installer notice evidence
+
+on:
+  push:
+    branches: [ci/windows-notices-audit]
+    paths: ['.github/workflows/windows-notices-audit.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    if: github.repository == 'blackSnack/ai-desktop-pet' && github.ref == 'refs/heads/ci/windows-notices-audit'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Fetch and inventory reviewed locked dependencies only
+        id: inventory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-msvc
+          npm ci --ignore-scripts --no-audit --no-fund
+          cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml
+          $graph = Join-Path $env:RUNNER_TEMP 'cargo-windows-resolve.json'
+          cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml > $graph
+          $evidence = Join-Path $env:RUNNER_TEMP 'pet-license-evidence'
+          node scripts/windows-license-inventory.mjs $evidence $graph
+          "Commit: $env:GITHUB_SHA" | Set-Content (Join-Path $evidence 'source.txt') -Encoding utf8
+          "Report: dependency/notice candidates only; not a license acceptance or installer certificate." | Add-Content (Join-Path $evidence 'source.txt') -Encoding utf8
+      - name: Collect native license candidate texts from pinned cargo-about
+        id: native
+        if: steps.inventory.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = Join-Path $env:RUNNER_TEMP 'cargo-about-0.9.3'
+          New-Item -ItemType Directory -Path $tool | Out-Null
+          $archive = Join-Path $tool 'cargo-about.tgz'
+          curl.exe --proto '=https' --proto-redir '=https' --max-time 120 --fail --silent --show-error --location 'https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-pc-windows-msvc.tar.gz' -o $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine '9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02') {
+            throw 'cargo-about binary archive digest mismatch'
+          }
+          tar -xzf $archive -C $tool
+          $executables = @(Get-ChildItem -LiteralPath $tool -Recurse -File -Filter 'cargo-about.exe')
+          if ($executables.Count -ne 1) { throw 'Expected one pinned cargo-about executable' }
+          $env:PATH = $executables[0].Directory.FullName + [IO.Path]::PathSeparator + $env:PATH
+          cargo about --version
+          $evidence = Join-Path $env:RUNNER_TEMP 'pet-license-evidence'
+          cargo about generate --fail --locked --offline --manifest-path src-tauri/Cargo.toml --config src-tauri/about.toml --output-file (Join-Path $evidence 'cargo-candidate-notices.txt') scripts/windows-cargo-license-notice.hbs
+      - name: Upload evidence, including unresolved candidates
+        if: always() && steps.inventory.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-notice-candidates-${{ github.sha }}
+          path: ${{ runner.temp }}/pet-license-evidence
+          if-no-files-found: error
+          retention-days: 7
+      - name: Reject unresolved npm notices
+        if: always() && steps.inventory.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $f = Join-Path $env:RUNNER_TEMP 'pet-license-evidence/dependency-inventory.json'
+          $data = Get-Content -Raw -LiteralPath $f | ConvertFrom-Json
+          if ($data.unresolvedFrontend.Count -gt 0) {
+            $data.unresolvedFrontend | Format-Table package, reason | Out-String | Write-Output
+            throw 'Manual license remediation required; never ship these candidates as a complete notice.'
+          }
