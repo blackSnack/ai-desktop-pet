@@ -4,14 +4,6 @@ import { createServer } from "node:net";
 import { isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
-// Renderers may share a WebView2 browser. Pass these once to the test process
-// so the programmatically-created pet and the main WebView get the same options.
-export function harnessBrowserArgs(port) {
-  assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);
-  return "--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port+
-    " --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI";
-}
-
 export function harnessConfig(base, dataDirectory, port) {
   assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);
   assert.ok(isAbsolute(dataDirectory), "Use a separate absolute WebView2 data directory");
@@ -20,7 +12,9 @@ export function harnessConfig(base, dataDirectory, port) {
     identifier: "io.github.blacksnack.ai-desktop-pet-ci-harness",
     productName: "AI Desktop Pet CI Harness",
     app: { windows: [{
-      ...base.app.windows[0], title: "AI Desktop Pet CI Harness"
+      ...base.app.windows[0], title: "AI Desktop Pet CI Harness", dataDirectory,
+      additionalBrowserArgs: "--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port+
+        " --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI"
     }] },
     bundle: { active: false, createUpdaterArtifacts: false }
   };

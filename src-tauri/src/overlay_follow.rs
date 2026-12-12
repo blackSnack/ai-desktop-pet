@@ -168,19 +168,33 @@ fn change_follow(app: &tauri::AppHandle, window: &tauri::WebviewWindow,
     }
     let overlay = match app.get_webview_window(OVERLAY) {
         Some(window) => window,
-        None => WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("pet-overlay.html".into()))
-            .title("AI 桌宠 · 跟随")
-            .inner_size(156.0, 144.0)
-            .decorations(false)
-            .transparent(true)
-            .shadow(false)
-            .resizable(false)
-            .visible(false)
-            .skip_taskbar(true)
-            .focused(false)
-            .focusable(false)
-            .always_on_top(true)
-            .build().map_err(|_| "follow-unavailable")?,
+        None => {
+            let mut builder = WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("pet-overlay.html".into()))
+                .title("AI 桌宠 · 跟随")
+                .inner_size(156.0, 144.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .resizable(false)
+                .visible(false)
+                .skip_taskbar(true)
+                .focused(false)
+                .focusable(false)
+                .always_on_top(true);
+            // WebView2 requires matching settings for WebViews using one browser
+            // profile (otherwise ERROR_INVALID_STATE). Match only immutable,
+            // application-defined options. No renderer-supplied args; both
+            // overrides are absent in the normal production configuration.
+            if let Some(main) = app.config().app.windows.iter().find(|cfg| cfg.label == "main") {
+                if let Some(args) = main.additional_browser_args.as_deref() {
+                    builder = builder.additional_browser_args(args);
+                }
+                if let Some(directory) = main.data_directory.as_ref() {
+                    builder = builder.data_directory(directory.clone());
+                }
+            }
+            builder.build().map_err(|_| "follow-unavailable")?
+        }
     };
     let start = || {
         // This is a whole-window input policy, not CSS pointer-events on the
