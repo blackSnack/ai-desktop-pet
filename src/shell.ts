@@ -1,10 +1,11 @@
 import { mountDesktopUpdater } from "./updater.ts";
 import "./ui/components.ts";
 import type { UiButton, UiCheck, UiInput, UiSelect } from "./ui/components.ts";
-import { chosenImageModel, usesCustomModel } from "./ui/model-choice.ts";
+import { CatalogRequest, modelGroups } from "./model-catalog-ui.ts";
+import type { CatalogProfile, ImageModel } from "./model-catalog-ui.ts";
 import { showStatus } from "./ui/status.ts";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { mountManagement } from "./management.ts";
 import { Runtime } from "./runtime.ts";
 import type { ActionAssets, Point, Pose } from "./runtime.ts";
 import { createDemoBridge } from "./wizard-demo.ts";
@@ -19,8 +20,6 @@ const labels: Record<Pose, string> = { idle: "待机", walk: "跟随", petted: "
 const stage = document.querySelector<HTMLCanvasElement>("#stage")!;
 const ctx = stage.getContext("2d")!;
 const pose = document.querySelector<HTMLOutputElement>("#pose")!;
-const follow = document.querySelector<HTMLButtonElement>("#follow")!;
-const close = document.querySelector<HTMLButtonElement>("#close")!;
 const frames = new Map<string, HTMLImageElement>();
 for (const clip of Object.values(assets)) for (const uri of clip.frames) {
   const image = new Image();
@@ -31,13 +30,21 @@ const halfWidth = 48, halfHeight = 37;
 const bounds = () => ({ width: stage.clientWidth, height: stage.clientHeight, halfWidth, halfHeight });
 let runtime = new Runtime(assets, bounds(), { x: stage.clientWidth / 2, y: stage.clientHeight - halfHeight });
 let dpr = 1;
+let renderedAssets: ActionAssets = assets;
+let initializedPreview = false;
 let lastDraw = "";
 function resize() {
+  const area = bounds();
+  if (!area.width || !area.height) return;
   dpr = Math.min(3, window.devicePixelRatio || 1);
   stage.width = Math.round(stage.clientWidth * dpr);
   stage.height = Math.round(stage.clientHeight * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  runtime.resize(bounds());
+  if (initializedPreview) runtime.resize(area);
+  else {
+    initializedPreview = true;
+    runtime = new Runtime(renderedAssets, area, {x:area.width / 2,y:area.height - halfHeight});
+  }
   lastDraw = "";
 }
 new ResizeObserver(resize).observe(stage);
@@ -59,42 +66,7 @@ stage.addEventListener("pointerup", (e) => runtime.release(e.pointerId, point(e)
 stage.addEventListener("pointercancel", (e) => runtime.cancel(e.pointerId));
 stage.addEventListener("lostpointercapture", (e) => runtime.cancel(e.pointerId));
 const inTauri = "__TAURI_INTERNALS__" in window;
-const desktopFollow = inTauri && /Windows/i.test(navigator.userAgent);
-const stageHint = document.querySelector<HTMLElement>("#stage-hint")!;
-function showFollow(on: boolean) {
-  follow.setAttribute("aria-pressed", String(on));
-  // Browser/non-Windows path still only follows inside the management canvas.
-  runtime.setFollowing(!desktopFollow && on);
-  if (desktopFollow) stageHint.textContent = on ? "跟随中 · 点击穿透 · 在此关闭" : "点击摸头 · 按住拖拽";
-}
-if (desktopFollow) {
-  follow.textContent = "桌面跟随";
-  follow.title = "跟随时桌宠不接收鼠标点击；在此关闭跟随，或在本面板摸头和拖拽。";
-  window.addEventListener("pagehide", () => {
-    void invoke("set_desktop_follow", {enabled: false}).catch(() => undefined);
-  }, {once: true});
-  void getCurrentWindow().listen("pet-follow-stopped", () => showFollow(false)).then(unlisten => {
-    window.addEventListener("pagehide", unlisten, {once: true});
-  }).catch(() => undefined);
-}
-follow.addEventListener("click", async () => {
-  const on = follow.getAttribute("aria-pressed") !== "true";
-  if (!desktopFollow) { showFollow(on); return; }
-  follow.disabled = true;
-  try { showFollow(await invoke<boolean>("set_desktop_follow", {enabled: on})); }
-  catch {
-    showFollow(false);
-    stageHint.textContent = on ? "桌面跟随未开启" : "已停止跟随，窗口未关闭";
-  } finally { follow.disabled = false; }
-});
-close.disabled = !inTauri;
-if (inTauri) {
-  const nativeWindow = getCurrentWindow();
-  close.addEventListener("click", () => void nativeWindow.close().catch(console.error));
-  document.querySelector("header span")!.addEventListener("pointerdown", (e) => {
-    if ((e as PointerEvent).button === 0) void nativeWindow.startDragging().catch(console.error);
-  });
-}
+const management = mountManagement(on => runtime.setFollowing(on));
 const demo = createDemoBridge(assets);
 let sceneRevision = 0;
 let releaseSaved: (() => void) | undefined;
@@ -109,8 +81,9 @@ function activateScene(clips: Pick<ActionAssets, ActionId>, label: string) {
     image.src = uri;
     frames.set(uri, image);
   }
+  renderedAssets = next;
   runtime = new Runtime(next, bounds(), snapshot);
-  runtime.setFollowing(!desktopFollow && follow.getAttribute("aria-pressed") === "true");
+  runtime.setFollowing(management.previewFollowing());
   const sceneLabel = document.getElementById("scene-label");
   if (sceneLabel) sceneLabel.textContent = label;
   lastDraw = "";
@@ -120,28 +93,115 @@ const authoring = mountWizard(demo, (clips, kind, version) => {
   releaseSaved = undefined;
   activateScene(clips, kind === "gateway" && version ? "AI 桌宠 · 已保存宠物" : "AI 桌宠 · 合成演示素材");
   old?.();
+  // Only Save and load in the native gateway flow opts into showing the
+  // independently click-through pet. A local demo trial remains in the panel.
+  if (inTauri && kind === "gateway" && version) {
+    void invoke("set_desktop_pet_visible", { visible: true }).catch(() =>
+      showStatus(profileField("pet-visibility-status"), "已保存；暂无法在桌面显示，可从托盘重试。", "warning")
+    );
+  }
 }, inTauri);
 function profileField<T extends HTMLElement>(id: string) { return document.getElementById(id) as T; }
 const mode = profileField("wizard-mode");
 const form = profileField<HTMLFormElement>("image-profile");
-const setProfile = profileField<UiButton>("profile-apply");
+const setProfile = profileField<HTMLButtonElement>("profile-apply");
 const enableDemo = profileField<UiButton>("profile-demo");
 const profileStatus = profileField("profile-status");
 const credential = profileField<UiInput>("profile-key");
 const protocolControl = profileField<UiSelect>("profile-protocol");
-const modelChoice = profileField<UiSelect>("profile-model-choice");
+const modelChoice = profileField<HTMLSelectElement>("profile-model-choice");
 const customModel = profileField<UiInput>("profile-model");
-function updateModelControls() {
-  const isMagpie = protocolControl.value === "magpie";
-  modelChoice.hidden = !isMagpie;
-  modelChoice.disabled = !isMagpie;
-  const manual = usesCustomModel(protocolControl.value, modelChoice.value);
-  customModel.hidden = !manual;
-  customModel.disabled = !manual;
-  customModel.required = manual;
+const refreshModels = profileField<UiButton>("profile-model-refresh");
+const modelManual = profileField<UiCheck>("profile-model-manual");
+const modelStatus = profileField("profile-model-status");
+const rootControl = profileField<UiInput>("profile-root");
+const httpControl = profileField<UiCheck>("profile-http");
+const consent = profileField<UiCheck>("profile-consent");
+const catalog = new CatalogRequest();
+let listedModels: ImageModel[] = [];
+let catalogLoading = false;
+let changingProfile = false;
+
+function modelId() {
+  if (modelManual.checked) return (customModel.value ?? "").trim();
+  return listedModels.some(x => x.id === modelChoice.value) ? modelChoice.value : "";
 }
-protocolControl.addEventListener("change", updateModelControls);
-modelChoice.addEventListener("change", updateModelControls);
+function updateModelControls() {
+  const manual = modelManual.checked;
+  modelChoice.disabled = !inTauri || catalogLoading || manual || !listedModels.length;
+  customModel.hidden = !manual;
+  customModel.disabled = !inTauri || !manual;
+  customModel.required = manual;
+  refreshModels.disabled = !inTauri || catalogLoading || !(rootControl.value ?? "").trim();
+  setProfile.disabled = !inTauri || changingProfile || !modelId() || !consent.checked || !(rootControl.value ?? "").trim();
+}
+function renderModels(rows: ImageModel[], current = "") {
+  const { groups, plain } = modelGroups(rows);
+  const placeholder = new Option(rows.length ? "从列表选择模型" : "请先获取模型", "", true, true);
+  placeholder.disabled = true;
+  const make = ({id,label,verified}: ImageModel) => new Option(label + (verified ? "" : "（能力待确认）"), id);
+  modelChoice.replaceChildren(placeholder, ...plain.map(make));
+  for (const [label, entries] of groups) {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    group.append(...entries.map(make));
+    modelChoice.append(group);
+  }
+  if (rows.some(x => x.id === current)) modelChoice.value = current;
+  updateModelControls();
+}
+function profileDraft(): CatalogProfile | undefined {
+  const protocol = protocolControl.value;
+  if (protocol !== "magpie" && protocol !== "openai" && protocol !== "gemini") return;
+  return {protocol, apiRoot: (rootControl.value ?? "").trim(), credential: credential.value || null, allowPrivateHttp: httpControl.checked};
+}
+function fingerprint(): readonly [unknown, string, string, boolean] {
+  return [protocolControl.value, (rootControl.value ?? "").trim(), credential.value ?? "", Boolean(httpControl.checked)];
+}
+let lastDraft = fingerprint();
+function invalidateModels() {
+  const values = fingerprint();
+  if (values.every((value, i) => value === lastDraft[i])) return;
+  lastDraft = values;
+  catalog.invalidate();
+  listedModels = [];
+  catalogLoading = false;
+  refreshModels.textContent = "获取模型";
+  modelStatus.textContent = "网关配置已更改，请重新获取模型。";
+  renderModels(listedModels);
+}
+for (const field of [protocolControl, rootControl, credential, httpControl]) {
+  for (const event of ["input", "change", "wa-input", "wa-change"]) field.addEventListener(event, invalidateModels);
+}
+for (const field of [modelChoice, modelManual, customModel, consent]) {
+  for (const event of ["input", "change", "wa-input", "wa-change"]) field.addEventListener(event, updateModelControls);
+}
+refreshModels.addEventListener("click", async () => {
+  if (!inTauri || catalogLoading) return;
+  const draft = profileDraft();
+  if (!draft?.apiRoot) return;
+  lastDraft = fingerprint();
+  const selected = modelChoice.value;
+  catalogLoading = true;
+  listedModels = [];
+  updateModelControls();
+  refreshModels.textContent = "读取中…";
+  modelStatus.textContent = "正在读取网关模型，不会生成图片。";
+  const loaded = await catalog.load(invoke, draft);
+  if (!loaded) return; // A field changed while the old request was in flight.
+  catalogLoading = false;
+  refreshModels.textContent = "刷新模型";
+  if ("error" in loaded) {
+    modelStatus.textContent = loaded.error ?? "无法读取模型列表";
+    renderModels([]);
+    return;
+  }
+  listedModels = loaded.result?.models ?? [];
+  modelStatus.textContent = listedModels.length === 0
+    ? "未发现图像编辑模型，可在高级选项中手动指定。"
+    : "找到 " + listedModels.length + " 项。" + (loaded.result?.incomplete ? "部分模型能力未能确认。" : "选择要用于此会话的模型。");
+  renderModels(listedModels, selected);
+});
 updateModelControls();
 const loadButton = profileField<UiButton>("wizard-load-package");
 const saveStatus = profileField("wizard-save-status");
@@ -171,27 +231,23 @@ async function loadPackage(explicit: boolean) {
 }
 loadButton.addEventListener("click", () => void loadPackage(true));
 if (inTauri) void loadPackage(false);
-let changingProfile = false;
 if (!inTauri) {
   setProfile.disabled = true;
   enableDemo.disabled = true;
   showStatus(profileStatus, "浏览器预览仅支持演示；使用原生应用连接网关");
 }
-form.addEventListener("submit", async event => {
+async function applyProfile(event: Event) {
   event.preventDefault();
   if (!inTauri || changingProfile || authoring.busy()) return;
-  if (!profileField<UiCheck>("profile-consent").checked) return;
-  const protocol = protocolControl.value;
-  if (protocol !== "magpie" && protocol !== "openai" && protocol !== "gemini") return;
-  const profile: SessionProfile = {
-    protocol,
-    apiRoot: profileField<UiInput>("profile-root").value.trim(),
-    model: chosenImageModel(protocol, modelChoice.value, customModel.value),
-    credential: credential.value || null,
-    allowPrivateHttp: profileField<UiCheck>("profile-http").checked
-  };
+  if (!consent.checked) return;
+  const draft = profileDraft();
+  const model = modelId();
+  if (!draft || !model) return;
+  const profile: SessionProfile = {...draft, model};
   credential.value = "";
+  lastDraft = fingerprint();
   changingProfile = true;
+  updateModelControls();
   try {
     await applyNativeProfile(invoke, profile);
     authoring.switchBridge(nativeImageBridge(invoke));
@@ -199,12 +255,16 @@ form.addEventListener("submit", async event => {
     showStatus(mode, "网关模式：点生成时才发送所选图片或已确认母版。取消只停止采用结果，上游仍可能执行或扣费。确认全部动作后，可保存到本机并在离线时重开。");
   } catch (error) {
     showStatus(profileStatus, error instanceof Error ? error.message : "无法应用设置", "danger");
-  } finally { profile.credential = null; changingProfile = false; }
-});
+  } finally { profile.credential = null; changingProfile = false; updateModelControls(); }
+}
+form.addEventListener("submit", applyProfile);
+
 enableDemo.addEventListener("click", async () => {
   if (!inTauri || changingProfile || authoring.busy()) return;
   credential.value = "";
+  lastDraft = fingerprint();
   changingProfile = true;
+  updateModelControls();
   try {
     await clearNativeProfile(invoke);
     authoring.switchBridge(demo);
@@ -212,7 +272,7 @@ enableDemo.addEventListener("click", async () => {
     showStatus(mode, "演示模式：候选和动作是内置素材，不调用网关；试播不保存到磁盘。");
   } catch (error) {
     showStatus(profileStatus, error instanceof Error ? error.message : "无法清除设置", "danger");
-  } finally { changingProfile = false; }
+  } finally { changingProfile = false; updateModelControls(); }
 });
 mountDesktopUpdater(inTauri ? invoke : undefined, () => loadingPackage || changingProfile || authoring.busy());
 let last = performance.now(), oldPose: Pose = "idle";

@@ -80,6 +80,11 @@ try {
     $app.Refresh()
     if ($app.HasExited) { throw 'Installed process exited during the stability interval.' }
     "Installed unsigned NSIS ($mode) $expected, opened its native window, and stayed up through the smoke interval." >> $env:GITHUB_STEP_SUMMARY
+    # Reuse the exact PR preview installation; no extra build, signing or
+    # updates. The helper produces evidence only through real shell input.
+    if (!$ReleaseCandidate -and $env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+        & (Join-Path $PSScriptRoot 'smoke-windows-tray.ps1') -App $app
+    }
     "No real provider, signed update, or WebView2 interaction used." >> $env:GITHUB_STEP_SUMMARY
 } finally {
     if ($null -ne $app -and -not $app.HasExited) {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use crate::package_store::{OwnedAssetPack, Store};
 
 const MAX_REFERENCE: usize = 8 * 1024 * 1024;
@@ -356,7 +356,9 @@ pub async fn publish_native_package(app: AppHandle, state: State<'_, Native>, ma
         Store::open(&root)?.publish(pack)
     }).await.map_err(|_| "storage-unavailable");
     state.lock()?.publishing = false;
-    outcome?
+    let result = outcome?;
+    if result.is_ok() { let _ = app.emit_to("pet-overlay", "pet-package-changed", ()); }
+    result
 }
 
 #[tauri::command]

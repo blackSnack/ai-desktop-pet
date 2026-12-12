@@ -78,10 +78,17 @@ function assertWalkFixture(input) {
 const three=sprite(36,24), front=sprite(24,28);
 const still=sprite(32,32), walk=sprite(64,32,true);
 const walkReady=assertWalkFixture(walk);
-let requestIndex=0, servedWalk=false, masterBytes;
+let requestIndex=0, servedWalk=false, masterBytes, catalogRequests=0;
 const problems=[];
 const fixture=createServer(async (req,res)=>{
   try {
+    if (req.method==="GET" && req.url==="/v1/models?kind=image") {
+      assert.equal(req.headers.authorization,"Bearer CiOnlySyntheticValue");
+      catalogRequests++;
+      res.writeHead(200,{"Content-Type":"application/json"});
+      res.end(JSON.stringify({data:[{id:"gflow/nano3",display_name:"Nano Banana 3",owned_by:"gflow",kind:"image",supported_endpoint_types:["image-generation","image-edit"]}]}));
+      return;
+    }
     assert.equal(req.method,"POST");
     assert.equal(req.url,"/v1/images/edits");
     assert.equal(req.headers.authorization,"Bearer CiOnlySyntheticValue");
@@ -255,20 +262,29 @@ if(guard && process.argv.length===4){
     const {page}=app;
     assert.equal(await page.evaluate(()=> "__TAURI_INTERNALS__" in window),true);
     await page.locator("#open-wizard").click();
+    await page.locator('[data-workflow-step="launch"]').click();
     // Fresh GitHub-hosted runner should not have a prior package. No app data is written or removed by the harness itself.
     await page.locator("#wizard-load-package").click();
     await status(page,"wizard-save-status","还没有本地保存的宠物");
+    await page.locator('[data-workflow-step="profile"]').click();
     await page.locator("#profile-root input").fill("http://127.0.0.1:"+fixture.address().port+"/v1");
     await page.locator("#profile-key input").fill("CiOnlySyntheticValue");
+    await page.locator("#profile-model-refresh").click();
+    await page.locator('#profile-model-choice option[value="gflow/nano3"]').waitFor({state:"attached"});
+    assert.equal(await page.locator("#profile-model-choice").inputValue(),"");
+    await page.locator("#profile-model-choice").selectOption("gflow/nano3");
     await page.locator("#profile-consent").click();
     await page.locator("#profile-apply").click();
     await status(page,"profile-status","已应用");
     assert.equal(requestIndex,0,"Applying native profile must not call gateway");
+    assert.equal(catalogRequests,1);
+    await page.locator('[data-workflow-step="refs"]').click();
     const png=(name,buffer)=>({name,mimeType:"image/png",buffer});
     await page.locator("#ref-threeView").setInputFiles(png("three.png",three));
     await page.locator("#preview-threeView").waitFor();
     assert.equal(await page.locator("#master-generate").evaluate(el=>el.disabled),true);
     await page.locator("#ref-front").setInputFiles(png("front.png",front));
+    await page.locator('[data-workflow-step="master"]').click();
     await page.locator("#master-generate").click();
     await page.locator("#master-preview").waitFor();
     assert.ok((await page.locator("#master-preview").getAttribute("src")).startsWith("blob:"));
@@ -295,6 +311,7 @@ if(guard && process.argv.length===4){
         throw error;
       }
     }
+    await page.locator('[data-workflow-step="launch"]').click();
     const before=await page.locator("#stage").evaluate(el=>el.toDataURL());
     await page.locator("#wizard-publish").click();
     await status(page,"scene-label","已保存宠物");
@@ -306,20 +323,26 @@ if(guard && process.argv.length===4){
     fixture.closeAllConnections();
     await new Promise(resolve=>fixture.close(resolve)); // No gateway at all for second app process.
     app=await start(binary,port);
+    await app.page.locator("#show-pet-preview").click();
     await status(app.page,"scene-label","已保存宠物");
     await app.page.waitForFunction(()=>{
       const el=document.querySelector("#stage");
       return el.getContext("2d").getImageData(0,0,el.width,el.height).data.some((v,i,a)=>i%4===0&&v===218&&a[i+1]===71&&a[i+2]===181&&a[i+3]===255);
     },undefined,{timeout:15000});
+    await app.page.locator('[data-panel="settings-panel"]').click();
     const toggle=app.page.locator("#follow");
     await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
     await followHitProbe(app,"inactive"); // A saved pet must not re-enable desktop follow on restart.
+    await app.page.locator("#desktop-visible").click();
     await toggle.press("Enter");
     await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="true");
     await followHitProbe(app,"active");
     await toggle.press("Enter"); // Stop from usable controls, never via the click-through overlay.
     await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
+    await followHitProbe(app,"active"); // Idle shown pet must also be click-through.
+    await app.page.locator("#desktop-visible").click();
     await followHitProbe(app,"inactive");
+    await app.page.locator("#show-pet-preview").click();
     const stage = await app.page.locator("#stage").boundingBox();
     assert.ok(stage);
     const pet = { x: stage.x + stage.width / 2, y: stage.y + stage.height - 37 };
