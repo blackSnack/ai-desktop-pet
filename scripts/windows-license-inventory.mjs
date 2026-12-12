@@ -70,25 +70,32 @@ export function cargoCandidates(data) {
   // dev-only edges do not participate. It is not a report of machine-code linkage.
   const nodes = new Map(data.resolve.nodes.map(x=>[x.id,x]));
   const packages = new Map(data.packages.map(x=>[x.id,x]));
-  const queue = [data.resolve.root];
-  const visited = new Set();
-  for (let cursor = 0; cursor < queue.length; ++cursor) {
-    const id = queue[cursor];
-    if (visited.has(id)) continue;
-    const node = nodes.get(id);
-    if (!node || !packages.has(id)) throw new Error('Missing Cargo graph entry');
-    visited.add(id);
-    for (const dep of node.deps) {
-      if (dep.dep_kinds.some(k => k.kind === null || k.kind === 'build')) queue.push(dep.pkg);
+  const walk = includeBuild => {
+    const queue = [data.resolve.root];
+    const visited = new Set();
+    for (let cursor = 0; cursor < queue.length; ++cursor) {
+      const id = queue[cursor];
+      if (visited.has(id)) continue;
+      const node = nodes.get(id);
+      const pkg = packages.get(id);
+      if (!node || !pkg) throw new Error('Missing Cargo graph entry');
+      if (!includeBuild && pkg.targets?.some(t => t.kind.includes('proc-macro'))) continue;
+      visited.add(id);
+      for (const dep of node.deps) {
+        if (dep.dep_kinds.some(k => k.kind === null || (includeBuild && k.kind === 'build'))) queue.push(dep.pkg);
+      }
     }
-  }
+    return visited;
+  };
+  const runtime = walk(false), visited = walk(true);
   return [...visited].map(id=>{
     const p = packages.get(id);
     if (p.source !== null && p.source !== 'registry+https://github.com/rust-lang/crates.io-index') {
       throw new Error('Unexpected nonregistry Rust package: '+p.name);
     }
     return { name:p.name, version:p.version, source:p.source === null ? 'local' : 'crates.io',
-      license:p.license ?? null, declaresLicenseFile:!!p.license_file, nativeLinkName:p.links ?? null };
+      license:p.license ?? null, declaresLicenseFile:!!p.license_file, nativeLinkName:p.links ?? null,
+      scope:runtime.has(id) ? 'runtime-candidate' : 'build-or-proc-macro-candidate' };
   }).sort((a,b)=>compare(a.name+' '+a.version,b.name+' '+b.version));
 }
 
@@ -108,6 +115,9 @@ async function main() {
   await writeFile(join(output,'dependency-inventory.json'), JSON.stringify(inventory,null,2)+'\n');
   await writeFile(join(output,'npm-candidate-notices.txt'),
     'Conservative npm inventory. Not a complete Windows installer notice.\n\n'+npm.textBlocks.join('\n\n')+'\n');
+  for (const p of graph.filter(x=>x.license?.includes('MPL-2.0'))) {
+    console.log('MPL candidate: '+p.name+' '+p.version+' ('+p.scope+')');
+  }
   console.log('npm candidate packages: '+npm.entries.length+'; unresolved: '+npm.unknown.length+
     '; Windows Cargo candidates: '+graph.length+'. Manual packaging review still required.');
 }
