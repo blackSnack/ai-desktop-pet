@@ -71,11 +71,11 @@ jobs:
             }
           }
           'Unsigned preview: manual install only. Not eligible for automatic updates.' >> $env:GITHUB_STEP_SUMMARY
-      - name: Smoke-test the unsigned installer on disposable Windows
+      - name: Smoke-test installer and native synthetic Magpie wizard
         if: steps.scope.outputs.runnable == 'true'
         shell: pwsh
-        timeout-minutes: 4
-        run: ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'pet-preview')
+        timeout-minutes: 8
+        run: ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'pet-preview') -VerifySyntheticWizard
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.scope.outputs.runnable == 'true'
         with:
