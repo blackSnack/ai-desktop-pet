@@ -16,3 +16,24 @@
 
 ## 原生适配接线
 用用户主动保存的版本根、协议、模型 ID 和从系统凭据库读出的可选密钥构造 `Gateway`；上层不保存请求失败后的候选图，并明确标识「未联系服务」「无法连接」「鉴权失败」「协议不支持/未返回图片」等状态。调用耗时网络和图片验证要离开 UI 线程，取消或关闭窗口后忽略过期结果，重新生成需要显式触发。
+
+### Magpie discovery
+
+On explicit catalog refresh, read `GET /v1/models?kind=image` from the same
+configured gateway and apply the same redirect, no-proxy and authentication
+policy as image edits. A bare Magpie host denotes its documented `/v1`
+prefix. A reverse proxy's explicit root is kept as supplied. The catalog
+never posts a generation job or carries images, and model metadata is not
+proof that paid generation will succeed.
+
+The chooser may list image-edit models and explicitly exposed groups
+(`group/`, `auto/`, or an explicit group marker). An advertised endpoint list
+without image edit is not eligible. Older rows with no edit metadata are
+unverified, not promoted as ready; chat, video and explicitly text-only
+entries are excluded. Do not fetch hidden groups from administrative APIs.
+
+The generation adapters for OpenAI and Gemini remain available. Automatic
+discovery currently reports unsupported for those dialects instead of
+mistaking a general model list for image-edit capability.
+
+Reference: [Magpie integration](https://usemagpie.ai/docs/integrate#models).
