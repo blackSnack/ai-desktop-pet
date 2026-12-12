@@ -65,11 +65,11 @@ function showFollow(on: boolean) {
   follow.setAttribute("aria-pressed", String(on));
   // Browser/non-Windows path still only follows inside the management canvas.
   runtime.setFollowing(!desktopFollow && on);
-  if (desktopFollow) stageHint.textContent = on ? "已开启 · 当前屏跟随" : "点击摸头 · 按住拖拽";
+  if (desktopFollow) stageHint.textContent = on ? "跟随中 · 点击穿透 · 在此关闭" : "点击摸头 · 按住拖拽";
 }
 if (desktopFollow) {
   follow.textContent = "桌面跟随";
-  follow.title = "独立窗口装载已保存角色，无保存时使用演示；点穿尚未验收";
+  follow.title = "跟随时桌宠不接收鼠标点击；在此关闭跟随，或在本面板摸头和拖拽。";
   window.addEventListener("pagehide", () => {
     void invoke("set_desktop_follow", {enabled: false}).catch(() => undefined);
   }, {once: true});

@@ -106,8 +106,37 @@ fn clear_follow(app: &tauri::AppHandle, state: &FollowState) {
     let _ = app.emit_to(OVERLAY, "pet-follow-mode", state.mode());
 }
 
-/// A local, explicit UI control; no port, path, coordinate or credentials can
-/// be supplied. A separate hidden overlay is created lazily on Windows.
+#[cfg(windows)]
+fn native_clickthrough(overlay: &tauri::WebviewWindow) -> bool {
+    use std::ffi::c_void;
+
+    // Tao's implementation needs both styles for a layered top-level window
+    // to pass mouse input to windows belonging to other processes. Read back
+    // the real HWND instead of treating a dispatched Tauri message as proof.
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TRANSPARENT: u32 = 0x20;
+    const WS_EX_LAYERED: u32 = 0x80000;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
+    }
+
+    let Ok(handle) = overlay.hwnd() else { return false; };
+    let required = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    // SAFETY: HWND originates from this Tauri overlay. GetWindowLongW only
+    // reads Win32 styles and safely reports zero for an invalid HWND.
+    let style = unsafe { GetWindowLongW(handle.0, GWL_EXSTYLE) } as u32;
+    style & required == required
+}
+
+#[cfg(windows)]
+fn hide_overlay(overlay: &tauri::WebviewWindow) -> Result<(), &'static str> {
+    if overlay.hide().is_ok() { return Ok(()); }
+    overlay.destroy().map_err(|_| "follow-hide-failed")
+}
+
+/// A local, explicit UI control. Follow is transient and never restored from
+/// app data. The separate Windows overlay is display-only, not a drag target.
 #[tauri::command]
 pub async fn set_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHandle,
     state: tauri::State<'_, FollowState>, enabled: bool) -> Result<bool, &'static str> {
@@ -115,43 +144,64 @@ pub async fn set_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHan
     #[cfg(not(windows))]
     { let _ = (app, state, enabled); Err("follow-unavailable") }
     #[cfg(windows)]
-    {
-        state.transition.compare_exchange(false, true, SeqCst, SeqCst)
-            .map_err(|_| "follow-busy")?;
-        let _transition = Transition(&state.transition);
-        if !enabled {
-            clear_follow(&app, &state);
-            if let Some(overlay) = app.get_webview_window(OVERLAY) {
-                overlay.hide().map_err(|_| "follow-hide-failed")?;
-            }
-            return Ok(false);
-        }
-        let overlay = match app.get_webview_window(OVERLAY) {
-            Some(window) => window,
-            None => WebviewWindowBuilder::new(&app, OVERLAY, WebviewUrl::App("pet-overlay.html".into()))
-                .title("AI 桌宠 · 跟随")
-                .inner_size(156.0, 144.0)
-                .decorations(false)
-                .transparent(true)
-                .shadow(false)
-                .resizable(false)
-                .visible(false)
-                .skip_taskbar(true)
-                .focused(false)
-                .focusable(false)
-                .always_on_top(true)
-                .build().map_err(|_| "follow-unavailable")?,
-        };
-        place_overlay(&overlay, &window)?;
-        if overlay.show().is_err() || !overlay.is_visible().unwrap_or(false) {
-            clear_follow(&app, &state);
-            let _ = overlay.hide();
-            return Err("follow-unavailable");
-        }
-        state.set_enabled(true);
-        let _ = app.emit_to(OVERLAY, "pet-follow-mode", state.mode());
-        Ok(true)
+    { let _ = state; set_desktop_follow_native(&app, enabled) }
+}
+
+/// For a native tray callback; call from a worker, not inside a Win32
+/// event callback, because first use lazily creates a WebView2 window.
+#[cfg(windows)]
+pub(crate) fn set_desktop_follow_native(app: &tauri::AppHandle, enabled: bool) -> Result<bool, &'static str> {
+    let window = app.get_webview_window("main").ok_or("follow-unavailable")?;
+    change_follow(app, &window, &app.state::<FollowState>(), enabled)
+}
+
+#[cfg(windows)]
+fn change_follow(app: &tauri::AppHandle, window: &tauri::WebviewWindow,
+    state: &FollowState, enabled: bool) -> Result<bool, &'static str> {
+    state.transition.compare_exchange(false, true, SeqCst, SeqCst)
+        .map_err(|_| "follow-busy")?;
+    let _transition = Transition(&state.transition);
+    if !enabled {
+        clear_follow(app, state);
+        if let Some(overlay) = app.get_webview_window(OVERLAY) { hide_overlay(&overlay)?; }
+        return Ok(false);
     }
+    let overlay = match app.get_webview_window(OVERLAY) {
+        Some(window) => window,
+        None => WebviewWindowBuilder::new(app, OVERLAY, WebviewUrl::App("pet-overlay.html".into()))
+            .title("AI 桌宠 · 跟随")
+            .inner_size(156.0, 144.0)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .resizable(false)
+            .visible(false)
+            .skip_taskbar(true)
+            .focused(false)
+            .focusable(false)
+            .always_on_top(true)
+            .build().map_err(|_| "follow-unavailable")?,
+    };
+    let start = || {
+        // This is a whole-window input policy, not CSS pointer-events on the
+        // canvas: both opaque sprite pixels and clear pixels must pass through.
+        overlay.set_ignore_cursor_events(true).map_err(|_| "follow-input-unavailable")?;
+        if !native_clickthrough(&overlay) { return Err("follow-input-unavailable"); }
+        place_overlay(&overlay, window)?;
+        overlay.show().map_err(|_| "follow-unavailable")?;
+        if !overlay.is_visible().unwrap_or(false) || !native_clickthrough(&overlay) {
+            return Err("follow-input-unavailable");
+        }
+        Ok(())
+    };
+    if let Err(error) = start() {
+        clear_follow(app, state);
+        hide_overlay(&overlay)?;
+        return Err(error);
+    }
+    state.set_enabled(true);
+    let _ = app.emit_to(OVERLAY, "pet-follow-mode", state.mode());
+    Ok(true)
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -203,8 +253,11 @@ pub async fn tick_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHa
         if !state.enabled.load(SeqCst) || mode_epoch != state.mode_epoch.load(SeqCst) {
             return Ok(FollowReply::Stopped);
         }
-        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true)
+            || !native_clickthrough(&window)
+        {
             clear_follow(&app, &state);
+            let _ = hide_overlay(&window);
             return Ok(FollowReply::Stopped);
         }
         let epoch = state.generation.load(SeqCst);
@@ -214,6 +267,7 @@ pub async fn tick_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHa
             Ok(movement) => movement,
             Err(_) => {
                 clear_follow(&app, &state);
+                let _ = hide_overlay(&window);
                 return Ok(FollowReply::Stopped);
             }
         };
@@ -223,6 +277,7 @@ pub async fn tick_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHa
         }
         if window.set_position(movement.position).is_err() {
             clear_follow(&app, &state);
+            let _ = hide_overlay(&window);
             return Ok(FollowReply::Stopped);
         }
         Ok(FollowReply::Move { facing: movement.facing })
