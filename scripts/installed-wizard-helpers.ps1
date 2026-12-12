@@ -1,0 +1,116 @@
+
+function Wait-AppControl([string[]]$Names,[string]$Id=''){
+  return Await {
+    $panel=[Windows.Automation.AutomationElement]::FromHandle($main)
+    foreach($name in $Names){
+      foreach($prop in @([Windows.Automation.AutomationElement]::NameProperty,[Windows.Automation.AutomationElement]::AutomationIdProperty)){
+        $value=if($prop -eq [Windows.Automation.AutomationElement]::NameProperty){$name}else{$Id}
+        if(!$value){continue}
+        $query=[Windows.Automation.PropertyCondition]::new($prop,$value)
+        foreach($item in $panel.FindAll([Windows.Automation.TreeScope]::Descendants,$query)){
+          try{
+            if($item.Current.ControlType -eq [Windows.Automation.ControlType]::Group -and $prop -eq [Windows.Automation.AutomationElement]::AutomationIdProperty){
+              $nested=$item.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new(
+                [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))
+              if($nested){$item=$nested}
+            }
+            if(!$item.Current.IsEnabled){continue}
+            if($item.Current.IsOffscreen){
+              $pattern=$null
+              if($item.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$pattern)){
+                $pattern.ScrollIntoView()
+              }
+            }
+            if($item.Current.IsOffscreen -or $item.Current.BoundingRectangle.IsEmpty){continue}
+            if($item.Current.ControlType -notin @([Windows.Automation.ControlType]::Text,[Windows.Automation.ControlType]::Group)){
+              return $item
+            }
+          }catch [Windows.Automation.ElementNotAvailableException]{}
+        }
+      }
+    }
+  } "installed app control: $($Names -join '/')"
+}
+function Click-App([string[]]$Names,[string]$Id=''){Click-Control (Wait-AppControl $Names $Id)}
+function Set-ControlValue($Element,[string]$Text){
+  $pattern=$null
+  if(!$Element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){
+    throw "Accessible input is missing: $($Element.Current.Name)"
+  }
+  $Element.SetFocus(); $pattern.SetValue($Text)
+}
+function Pick-Reference([string]$Label,[string]$Id,[string]$File){
+  Click-App @($Label) $Id
+  $dialog=Await {
+    $dialogH=[PetTrayProof]::GetForegroundWindow()
+    if(!$dialogH -or $dialogH -eq $main){return}
+    $name=[Text.StringBuilder]::new(72)
+    [void][PetTrayProof]::GetClassNameW($dialogH,$name,$name.Capacity)
+    if($name.ToString() -ne '#32770'){return}
+    [uint32]$owner=0;[void][PetTrayProof]::GetWindowThreadProcessId($dialogH,[ref]$owner)
+    for($i=0;$owner -and $i -lt 12;$i++){
+      if($owner -eq $App.Id){return $dialogH}
+      $r=Get-CimInstance Win32_Process -Filter ('ProcessId='+$owner)
+      if(!$r -or !$r.ParentProcessId -or $owner -eq $r.ParentProcessId){return}
+      $owner=$r.ParentProcessId
+    }
+  } 'owned Windows Open dialog'
+  $row=[Windows.Automation.AutomationElement]::FromHandle($dialog)
+  $condition=[Windows.Automation.AndCondition]::new(
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'1001'),
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+  )
+  $edit=$row.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+  if(!$edit){throw 'Owned Open dialog has no accessible filename field'}
+  Set-ControlValue $edit $File
+  $confirm=$row.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'1'))
+  if(!$confirm){throw 'Owned Open dialog has no Open button'}
+  Click-Control $confirm
+  [void](Await {[PetTrayProof]::GetForegroundWindow() -eq $main} 'selected fixture closes Windows Open dialog')
+}
+function Run-InstalledWizard {
+  $cfg = Get-Content -Raw -LiteralPath (Join-Path $FixtureDirectory 'fixture-port.txt')
+  [int]$port=0
+  if(![int]::TryParse($cfg,[ref]$port) -or $port -lt 1024 -or $port -gt 65535){throw 'Fixture listener not validated'}
+  $listeners=@(Get-NetTCPConnection -State Listen -LocalPort $port)
+  if($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or $listeners[0].OwningProcess -ne $FixtureProcessId){
+    throw 'Fixture does not belong to the owned loopback server.'
+  }
+  $gateway="http://127.0.0.1:$port"
+  Click-App @('创建主宠') 'open-wizard'
+  Click-App @('01 配置网关')
+  Set-ControlValue (Wait-AppControl @('网关 API 基址')) "$gateway/v1"
+  Set-ControlValue (Wait-AppControl @('临时凭据（如网关需要）')) 'CiOnlySyntheticValue'
+  Click-App @('获取模型')
+  $combo = Wait-AppControl @('图像编辑模型') 'profile-model-choice'
+  Click-Control $combo
+  Click-App @('Nano Banana 3')
+  Click-App @('了解生成会上传所选图片，且可能计费') 'profile-consent'
+  Click-App @('应用到本次会话') 'profile-apply'
+  $initial=Invoke-RestMethod "$gateway/fixture-proof"
+  if($initial.catalogRequests -ne 1 -or $initial.requestIndex -ne 0){throw 'Installed model selection was not a single read-only catalog request'}
+  Click-App @('02 参考图片')
+  Pick-Reference '三视图拼图' 'ref-threeView' (Join-Path $FixtureDirectory 'fixture-three.png')
+  Pick-Reference '独立正视图' 'ref-front' (Join-Path $FixtureDirectory 'fixture-front.png')
+  Click-App @('03 母版与动作')
+  Click-App @('生成母版') 'master-generate'
+  Click-App @('确认母版') 'master-accept'
+  foreach($asset in @('待机','走路','摸头','拖起')){
+    Click-App @("$asset：生成动作")
+    Click-App @("$asset：确认")
+  }
+  Click-App @('04 装载桌宠')
+  Click-App @('保存并装载') 'wizard-publish'
+  [void](Await {Pet-Visible} 'installed save draws desktop pet')
+  $proof=Invoke-RestMethod "$gateway/fixture-proof"
+  if($proof.catalogRequests -ne 1 -or $proof.requestIndex -ne 5 -or $proof.problems -ne 0 -or !$proof.servedWalk){
+    throw 'Installed wizard did not use both synthetic references and one confirmed master for its four motions'
+  }
+  Click-App @('设置')
+  Click-App @('开启') 'follow'
+  $hit=Join-Path $PSScriptRoot 'test-windows-follow-hit.ps1'
+  & powershell.exe -NoLogo -NoProfile -NonInteractive -STA -File $hit -PetProcessId $App.Id -Expected active
+  if($LASTEXITCODE -ne 0){throw 'Installed moving pet intercepted an underlying click or absence was not proved'}
+  Click-App @('关闭') 'follow'
+  'Installed WebView: clicked through real gateway controls, two native file pickers, master and four motions, save, and native follow click canary.' >> $env:GITHUB_STEP_SUMMARY
+}

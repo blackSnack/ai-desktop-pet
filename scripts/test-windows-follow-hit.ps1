@@ -8,9 +8,12 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 }
 $app = Get-Process -Id $PetProcessId
 $runnerPath = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\') + '\'
-if (-not $app.Path.StartsWith($runnerPath, [StringComparison]::OrdinalIgnoreCase) -or
-    $app.Path.Substring($runnerPath.Length) -notmatch '^pet-native-harness-[a-f0-9]{32}\\target\\release\\ai-desktop-pet\.exe$') {
-  throw 'Only probe the exact CI harness process.'
+if (-not $app.Path.StartsWith($runnerPath, [StringComparison]::OrdinalIgnoreCase)) {throw 'App is outside the disposable runner path.'}
+$relativeBin = $app.Path.Substring($runnerPath.Length)
+if ($relativeBin -notmatch '^pet-native-harness-[a-f0-9]{32}\\target\\release\\ai-desktop-pet\.exe$' -and
+    ($env:GITHUB_EVENT_NAME -cne 'pull_request' -or
+     $relativeBin -notmatch '^pet-install-smoke-[a-f0-9]{32}\\install\\ai-desktop-pet\.exe$')) {
+  throw 'Only probe the exact CI harness process or installed PR preview.'
 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @"
@@ -70,7 +73,7 @@ public static class PetHitTest {
         GetWindowText(h, name, name.Capacity);
         // This probe targets the separately named, process-owned follow surface.
         string title = name.ToString();
-        if (title.StartsWith("AI ", StringComparison.Ordinal) && title != "AI Desktop Pet CI Harness") {
+        if (title.StartsWith("AI ", StringComparison.Ordinal) && title.Contains(" \u00b7 ")) {
           result = h; return false;
         }
       }

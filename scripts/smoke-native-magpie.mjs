@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
-import { dirname, isAbsolute, relative } from "node:path";
+import { dirname, isAbsolute, relative, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
@@ -81,6 +81,9 @@ const walkReady=assertWalkFixture(walk);
 let requestIndex=0, servedWalk=false, masterBytes, catalogRequests=0;
 const problems=[];
 const fixture=createServer(async (req,res)=>{
+  if (process.argv[2]==="--installed-fixture" && req.method==="GET" && req.url==="/fixture-proof") {
+    res.writeHead(200,{"Content-Type":"application/json"}); res.end(JSON.stringify({catalogRequests,requestIndex,problems:problems.length,servedWalk})); return;
+  }
   try {
     if (req.method==="GET" && req.url==="/v1/models?kind=image") {
       assert.equal(req.headers.authorization,"Bearer CiOnlySyntheticValue");
@@ -249,7 +252,14 @@ function status(page,id,value) {
 }
 const guard = process.platform==="win32" && process.env.GITHUB_ACTIONS==="true" &&
   process.env.RUNNER_ENVIRONMENT==="github-hosted" && process.env.RUNNER_TEMP;
-if(guard && process.argv.length===4){
+if (guard && process.argv.length===4 && process.argv[2]==="--installed-fixture") {
+  const temp=await realpath(process.env.RUNNER_TEMP), proofDir=await realpath(process.argv[3]);
+  assert.match(relative(temp,proofDir),/^pet-install-smoke-[0-9a-f]{32}$/i);
+  await writeFile(join(proofDir,"fixture-three.png"),three);
+  await writeFile(join(proofDir,"fixture-front.png"),front);
+  await new Promise((ok,fail)=>{ fixture.once("error",fail); fixture.listen(0,"127.0.0.1",ok); });
+  await writeFile(join(proofDir,"fixture-port.txt"),String(fixture.address().port));
+} else if(guard && process.argv.length===4){
   const temp=await realpath(process.env.RUNNER_TEMP), binary=await realpath(process.argv[2]);
   const port=Number(process.argv[3]), rel=relative(temp,binary);
   assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);

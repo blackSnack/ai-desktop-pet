@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][System.Diagnostics.Process]$App)
+param([Parameter(Mandatory)][System.Diagnostics.Process]$App,[Parameter(Mandatory)][string]$FixtureDirectory,[Parameter(Mandatory)][int]$FixtureProcessId)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:GITHUB_EVENT_NAME -cne 'pull_request' -or !$env:RUNNER_TEMP) { throw 'Installed tray test is limited to disposable Windows PR runners' }
@@ -13,6 +13,8 @@ public static class PetTrayProof {
  [StructLayout(LayoutKind.Sequential)] public struct Point {public int X,Y;}
  [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x,y; public uint data, flags, time; public UIntPtr extra; }
  [StructLayout(LayoutKind.Sequential)] struct Input { public uint kind; public Mouse mouse; }
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hwnd,System.Text.StringBuilder buffer,int n);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
@@ -78,6 +80,7 @@ function Pet-Visible {
   [uint32]$ownerId=0;[void][PetTrayProof]::GetWindowThreadProcessId($overlay,[ref]$ownerId)
   return ($ownerId -eq $App.Id)
 }
+ . (Join-Path $PSScriptRoot 'installed-wizard-helpers.ps1')
 try{
   $App.Refresh();$main=$App.MainWindowHandle
   if($main -eq [IntPtr]::Zero -or ![PetTrayProof]::PostMessageW($main,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Owned panel unavailable'}
@@ -85,6 +88,9 @@ try{
   Open-TrayMenu; Click-Menu '打开面板'
   [void](Await {!$App.HasExited -and [PetTrayProof]::IsWindowVisible($main)} 'Open panel shows the same window')
   if(Pet-Visible){throw 'Pet unexpectedly visible at startup'}
+  Run-InstalledWizard
+  Open-TrayMenu; Click-Menu ('显示桌宠')
+  [void](Await {!(Pet-Visible)} 'Show pet hides the newly saved pet')
   Open-TrayMenu; Click-Menu '显示桌宠'
   [void](Await {Pet-Visible} 'Show pet displays the separate overlay')
   Open-TrayMenu; Click-Menu '显示桌宠'
