@@ -35,10 +35,31 @@ try {
   await launch.focus();
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => document.getElementById("wizard").open && document.activeElement?.id === "ref-threeView");
-  for (const key of [...Array(24).fill("Tab"), ...Array(24).fill("Shift+Tab")]) {
-    await page.keyboard.press(key);
-    assert.ok(await dialog.evaluate(el => document.activeElement === el || el.contains(document.activeElement)));
+  // A native modal makes background DOM inert but Chromium can still pass
+  // through browser chrome at a traversal boundary (activeElement is body).
+  // Reject any focus on background page controls and require real traversal
+  // inside the modal rather than pinning focus on the initial input.
+  for (const key of ["Tab", "Shift+Tab"]) {
+    const visited = new Set();
+    for (let i = 0; i < 24; i++) {
+      await page.keyboard.press(key);
+      const focus = await dialog.evaluate(el => {
+        const active = document.activeElement;
+        return {
+          modal: el.shadowRoot.querySelector("dialog").matches(":modal"),
+          inside: active === el || el.contains(active),
+          boundary: active === document.body || active === null,
+          name: active?.id || active?.localName
+        };
+      });
+      assert.ok(focus.modal);
+      assert.ok(focus.inside || focus.boundary, `${key} step ${i + 1} escaped to ${focus.name}`);
+      if (focus.inside) visited.add(focus.name);
+    }
+    assert.ok(visited.size >= 3, `${key} did not traverse dialog controls: ${[...visited]}`);
   }
+  await page.evaluate(() => document.getElementById("follow").focus());
+  assert.equal(await page.evaluate(() => document.activeElement?.id === "follow"), false);
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.getElementById("wizard").open && document.activeElement?.id === "open-wizard");
   await launch.focus();
