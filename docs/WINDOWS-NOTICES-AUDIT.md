@@ -26,3 +26,9 @@
 
 - Run [48996709432](https://github.com/blackSnack/ai-desktop-pet/actions/runs/48996709432) 成功生成了 Cargo 许可原文候选；[证据产物](https://github.com/blackSnack/ai-desktop-pet/actions/runs/48996709432/artifacts/16626825101) 包含两套锁摘要、原文和 Vite 模块映射。四个 MPL 按图属于运行时候选（cssparser、dtoa-short、option-ext、selectors）；cssparser-macros 为 proc-macro/build 候选。Vite 输出还包含一类 Vite 生成的运行时模块，须纳入其 MIT 溯源。npm 保守差异 gate 仍为红：前述三项未在 Vite 成品模块图观察到，但尚未在安装包级闭合审计。
 - `nsis_tauri_utils` 0.6.1 [发行源](https://github.com/tauri-apps/nsis-tauri-utils/releases/tag/nsis_tauri_utils-v0.6.1) 确认归档与各架构 DLL 摘要；同一上游 tag 没有 Cargo.lock，不能把根许可或 workspace 声明当作已得知发布 DLL 的完整三方清单。优先找上游同一发布的锁/SBOM/构建记录，或者采用锁定来源的可复现插件构建并验证兼容性。签名开关保持关闭。
+
+## 独立安装验证与 NSIS 插件发布来源
+
+- NSIS 3.13 对照 Tauri 固定发行归档 SHA-256 `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`。预检设置 `NSIS_PATH` 使用该归档，使用 NSIS 原始 COPYING；两条验证都明确设置 zlib。预检不改变主分支的发布配置。
+- 已找到 [0.6.1 上游发布构建](https://github.com/tauri-apps/nsis-tauri-utils/actions/runs/44782491012/job/136448554597)：精确源提交 `0e7fc3e4bb8abef88a58c2f8a0644c75bf4334ab`，日志在锁定四个依赖并完成三个架构构建后生成 ZIP `83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96` 并上传 [发行资产 772686201](https://api.github.com/repos/tauri-apps/nsis-tauri-utils/releases/assets/772686201)。构建日志列明 `nsis-plugin 0.1.2`、`semver 1.0.28`、`windows-sys 0.61.2`、`windows-link 0.2.1`。与 ZIP 和三份 DLL 哈希相符，不是按现有 Cargo.toml 猜测历史依赖。预检从固定源提交下载上游原始两份许可，从 crates.io 下载这四个已知版本及 index 中的 SHA-256 并提取许可或 NOTICE。
+- 预检不上传安装包、不触及生产签名。主分支启用任何新打包前，须根据实际 runner 结果和成品目录复核：NSIS stub/插件、运行库、Vite 静态资源、SQLite/本地原生依赖、自解压安装后的字节与用户本地路径；同时保留两版本真实应用升级、坏签名拒绝及角色保留。
