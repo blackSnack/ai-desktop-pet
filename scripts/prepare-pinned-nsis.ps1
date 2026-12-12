@@ -17,8 +17,10 @@ $dest = Join-Path $env:RUNNER_TEMP 'notice-nsis'
 Expand-Archive -LiteralPath $nsis -DestinationPath $dest
 $env:NSIS_PATH = Join-Path $dest 'nsis-3.13'
 $makensis = Join-Path $env:NSIS_PATH 'makensis.exe'
-if ((Get-FileHash -LiteralPath $makensis -Algorithm SHA1).Hash -ine '6d45d4e8ccf18fe1fdac9164058f356102a2ecf2') {
-    throw 'Pinned top-level Tauri NSIS compiler fingerprint mismatch'
+if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw 'Pinned top-level makensis launcher missing' }
+$nsisExe = Join-Path $env:NSIS_PATH 'NSIS.exe'
+if ((Get-FileHash -LiteralPath $nsisExe -Algorithm SHA1).Hash -ine '6d45d4e8ccf18fe1fdac9164058f356102a2ecf2') {
+    throw 'Pinned Tauri NSIS.exe fingerprint mismatch'
 }
 if (-not (Test-Path -LiteralPath (Join-Path $env:NSIS_PATH 'COPYING') -PathType Leaf)) { throw 'Pinned NSIS archive lacked COPYING' }
 $plugin = Join-Path $env:RUNNER_TEMP 'notice-nsis-plugin.zip'
