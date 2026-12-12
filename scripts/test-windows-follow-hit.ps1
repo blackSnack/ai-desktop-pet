@@ -50,8 +50,14 @@ public static class PetHitTest {
   }
   [StructLayout(LayoutKind.Sequential)] public struct Input { public uint kind; public MouseInput mouse; }
   [DllImport("user32.dll")] public static extern uint SendInput(uint count, Input[] input, int bytes);
-  public static bool Click(Point p) {
-    if (!SetCursorPos(p.x, p.y)) return false;
+  public static bool Click(Point p, IntPtr surface, IntPtr target) {
+    Point actual; Rect rect;
+    if (!SetCursorPos(p.x, p.y) || !GetCursorPos(out actual) || actual.x != p.x || actual.y != p.y
+      || !IsWindowVisible(surface) || !GetWindowRect(surface, out rect)
+      || actual.x < rect.left || actual.x >= rect.right || actual.y < rect.top || actual.y >= rect.bottom)
+      return false;
+    var hit = GetAncestor(WindowFromPhysicalPoint(actual), 2);
+    if (hit != surface && hit != target) return false;
     var down = new Input { mouse = new MouseInput { flags = 0x0002 } };
     var up = new Input { mouse = new MouseInput { flags = 0x0004 } };
     var bytes = Marshal.SizeOf(typeof(Input));
