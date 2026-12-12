@@ -5,7 +5,8 @@ import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { dirname, isAbsolute, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
+import { createHash } from "node:crypto";
 import { chromium } from "playwright";
 
 const sig = Buffer.from([137,80,78,71,13,10,26,10]);
@@ -26,7 +27,7 @@ function sprite(w,h,two=false) {
   const stride=w*4+1, pixels=Buffer.alloc(stride*h);
   for(let y=4;y<h-4;y++) for(let x=0;x<w;x++){
     const half=two?w/2:w, local=x%half;
-    if(local<4||local>=half-4) continue;
+    if(local<4||local>=half-4 || (two && x>=half && local>half/2 && y>h-10)) continue;
     const at=y*stride+1+x*4;
     pixels.set([x<half?218:34,71,181,255],at);
   }
@@ -38,9 +39,45 @@ function reference(value) {
   assert.ok(bytes.subarray(0,8).equals(sig));
   return { bytes, dimensions:[bytes.readUInt32BE(16),bytes.readUInt32BE(20)] };
 }
+// Check the actual encoded RGBA asset before testing any native approval.
+function assertWalkFixture(input) {
+  const width=input.readUInt32BE(16), height=input.readUInt32BE(20);
+  assert.deepEqual([width,height],[64,32]);
+  const idat=[];
+  for(let offset=8;offset<input.length;){
+    const len=input.readUInt32BE(offset), kind=input.toString("ascii",offset+4,offset+8);
+    if(kind==="IDAT")idat.push(input.subarray(offset+8,offset+8+len));
+    offset+=len+12;
+  }
+  const raw=inflateSync(Buffer.concat(idat)), stride=width*4+1, half=width/2;
+  assert.equal(raw.length,stride*height);
+  const panels=[createHash("sha256"),createHash("sha256")];
+  const visible=[0,0];
+  for(let y=0;y<height;y++){
+    assert.equal(raw[y*stride],0); // Fixtures encode unfiltered scanlines.
+    const row=raw.subarray(y*stride+1,(y+1)*stride);
+    assert.equal(row[(half-1)*4+3],0,"Walk has no clear seam on left panel");
+    assert.equal(row[half*4+3],0,"Walk has no clear seam on right panel");
+    for(let i=0;i<2;i++){
+      const segment=row.subarray(i*half*4,(i+1)*half*4);
+      panels[i].update(segment);
+      assert.equal(segment[3],0);
+      assert.equal(segment.at(-1),0);
+      for(let x=3;x<segment.length;x+=4){
+        if(y===0||y===height-1)assert.equal(segment[x],0);
+        if(segment[x]===255)visible[i]++;
+      }
+    }
+  }
+  assert.ok(visible.every(x=>x>=16));
+  const hashes=panels.map(h=>h.digest("hex"));
+  assert.notEqual(hashes[0],hashes[1]);
+  return {panelSize:[half,height], seam:"transparent", panelSHA256:hashes};
+}
 const three=sprite(36,24), front=sprite(24,28);
-const still=sprite(32,32), walk=sprite(64,32);
-let requestIndex=0, masterBytes;
+const still=sprite(32,32), walk=sprite(64,32,true);
+const walkReady=assertWalkFixture(walk);
+let requestIndex=0, servedWalk=false, masterBytes;
 const problems=[];
 const fixture=createServer(async (req,res)=>{
   try {
@@ -77,7 +114,7 @@ const fixture=createServer(async (req,res)=>{
       assert.match(body.prompt,[/standing idle pose/,/two equal columns/,/petted on the head/,/held up, paws dangling/][requestIndex-1]);
       if(requestIndex===1) masterBytes=ref.bytes;
       else assert.ok(masterBytes.equals(ref.bytes),"An action did not reuse the locked parent asset");
-      if(requestIndex===2) image=walk;
+      if(requestIndex===2) { image=walk; servedWalk=true; }
     }
     requestIndex++;
     res.writeHead(200,{"Content-Type":"application/json"});
@@ -231,8 +268,23 @@ if(guard && process.argv.length===4){
     assert.ok(await page.locator("#wizard-publish").evaluate(el=>el.disabled));
     for (const [i,label] of ["待机","走路","摸头","拖起"].entries()){
       await page.getByRole("button",{name:label+"：生成动作",exact:true}).click();
-      await page.getByRole("button",{name:label+"：确认",exact:true}).click();
-      assert.equal(requestIndex,i+2);
+      try {
+        await page.getByRole("button",{name:label+"：确认",exact:true}).click();
+        assert.equal(requestIndex,i+2);
+      } catch(error) {
+        const reported = await page.locator("#action-list > section").nth(i).locator("wa-callout").textContent({timeout:2000}).catch(()=>"");
+        const quality = [
+          ["走路图未得到", "walk-panels-invalid"],
+          ["两张走路姿态相同", "walk-panels-identical"],
+          ["图像没有透明留边", "transparent-padding-required"],
+          ["图片没有可用主体", "subject-empty"]
+        ].find(([prefix])=>reported?.includes(prefix))?.[1] ?? "other-or-unavailable";
+        console.error("Synthetic action approval:", JSON.stringify({
+          step:i+1, quality, acceptedFixtureRequests:requestIndex,
+          rejectedFixtureRequests:problems.length, servedWalk, walkFixture:walkReady
+        }));
+        throw error;
+      }
     }
     const before=await page.locator("#stage").evaluate(el=>el.toDataURL());
     await page.locator("#wizard-publish").click();
@@ -252,6 +304,9 @@ if(guard && process.argv.length===4){
     },undefined,{timeout:15000});
     assert.equal(requestIndex,5);
     assert.deepEqual(problems,[]);
+    console.log("Synthetic fixture evidence:", JSON.stringify({
+      acceptedFixtureRequests:requestIndex, rejectedFixtureRequests:problems.length, servedWalk, walkFixture:walkReady
+    }));
     console.log("CI-only, same-source WebView2 + Rust synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas render. No real MAGPIE, signed update, or Win32 follow claim.");
   } finally {
     if(app){await stop(app.proc,app.page);await app.browser.close().catch(()=>{});}
