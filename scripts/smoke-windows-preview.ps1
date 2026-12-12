@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ArtifactDirectory, [switch]$VerifySyntheticWizard)
+param([Parameter(Mandatory)][string]$ArtifactDirectory)
 
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
@@ -52,15 +52,7 @@ try {
     $app.Refresh()
     if ($app.HasExited) { throw 'Installed process exited during the stability interval.' }
     "Installed unsigned NSIS preview $expected, opened its native window, and stayed up through the smoke interval." >> $env:GITHUB_STEP_SUMMARY
-    if ($VerifySyntheticWizard) {
-        [void]$app.CloseMainWindow()
-        if (-not $app.WaitForExit(5000)) { $app.Kill($true); [void]$app.WaitForExit(5000) }
-        node (Join-Path $PSScriptRoot 'smoke-native-magpie.mjs') $binary
-        if ($LASTEXITCODE -ne 0) { throw 'Installed synthetic MAGPIE wizard smoke failed.' }
-        'Installed WebView2 and Rust: loopback MAGPIE fixture, four approved actions and offline restart. No real provider or signed update.' >> $env:GITHUB_STEP_SUMMARY
-    } else {
-        "No real provider, signed update, or WebView2 interaction used." >> $env:GITHUB_STEP_SUMMARY
-    }
+    "No real provider, signed update, or WebView2 interaction used." >> $env:GITHUB_STEP_SUMMARY
 } finally {
     if ($null -ne $app -and -not $app.HasExited) {
         [void]$app.CloseMainWindow()

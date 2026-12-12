@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createServer as createTcpServer } from "node:net";
 import { promisify } from "node:util";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync } from "node:zlib";
 import { chromium } from "playwright";
@@ -106,19 +105,7 @@ async function stop(owned, page) {
 }
 const runPowerShell = promisify(execFile);
 
-// Use Microsoft's documented explicit WebView2 debug port. Chromium's
-// DevToolsActivePort file layout is not a supported WebView2 contract.
-async function reserveLoopbackPort() {
-  const reservation = createTcpServer();
-  await new Promise((ok, fail) => {
-    reservation.once("error", fail);
-    reservation.listen(0, "127.0.0.1", ok);
-  });
-  const port = reservation.address().port;
-  await new Promise((ok, fail) => reservation.close(error => error ? fail(error) : ok()));
-  return port;
-}
-
+// Verify the listener opened by the CI-only Tauri config before connecting.
 async function probeOwnedDebugger(port, pid) {
   assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);
   assert.ok(Number.isInteger(pid) && pid > 0);
@@ -166,15 +153,12 @@ function expectedAppPage(page) {
   } catch { return false; }
 }
 
-async function start(binary,profile) {
-  const port = await reserveLoopbackPort();
+async function start(binary,port) {
   const origin="http://127.0.0.1:"+port;
-  const env = {
-    ...process.env, WEBVIEW2_USER_DATA_FOLDER:profile,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port+
-      " --disable-background-networking --disable-component-update"
-  };
-  delete env.WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER;
+  const env = {...process.env};
+  for (const name of ["WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER","WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]) {
+    delete env[name];
+  }
   const proc=spawn(binary,[],{cwd:dirname(binary),stdio:"ignore", windowsHide:false, env});
   let error;
   proc.on("error", err=>{error=err;});
@@ -212,16 +196,16 @@ function status(page,id,value) {
 }
 const guard = process.platform==="win32" && process.env.GITHUB_ACTIONS==="true" &&
   process.env.RUNNER_ENVIRONMENT==="github-hosted" && process.env.RUNNER_TEMP;
-if(guard && process.argv.length===3){
+if(guard && process.argv.length===4){
   const temp=await realpath(process.env.RUNNER_TEMP), binary=await realpath(process.argv[2]);
-  const rel=relative(temp,binary);
-  assert.match(rel,/^pet-install-smoke-[0-9a-f]{32}\\install\\ai-desktop-pet\.exe$/i);
+  const port=Number(process.argv[3]), rel=relative(temp,binary);
+  assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);
+  assert.match(rel,/^pet-native-harness-[0-9a-f]{32}\\target\\release\\ai-desktop-pet\.exe$/i);
   assert.ok(!isAbsolute(rel));
-  const root=await mkdtemp(join(temp,"pet-native-flow-"));
   await new Promise((ok,fail)=>{ fixture.once("error",fail); fixture.listen(0,"127.0.0.1",ok); });
   let app;
   try {
-    app=await start(binary,join(root,"webview-fresh"));
+    app=await start(binary,port);
     const {page}=app;
     assert.equal(await page.evaluate(()=> "__TAURI_INTERNALS__" in window),true);
     await page.locator("#open-wizard").click();
@@ -256,10 +240,11 @@ if(guard && process.argv.length===3){
     await page.waitForFunction(before=>document.querySelector("#stage").toDataURL()!==before,before,{timeout:15000});
     await stop(app.proc,app.page);
     await app.browser.close().catch(()=>{});
+    await until(async () => (await probeOwnedDebugger(port,app.proc.pid)).startsWith("absent/"),10000);
     app=undefined;
     fixture.closeAllConnections();
     await new Promise(resolve=>fixture.close(resolve)); // No gateway at all for second app process.
-    app=await start(binary,join(root,"webview-reopened"));
+    app=await start(binary,port);
     await status(app.page,"scene-label","已保存宠物");
     await app.page.waitForFunction(()=>{
       const el=document.querySelector("#stage");
@@ -267,13 +252,12 @@ if(guard && process.argv.length===3){
     },undefined,{timeout:15000});
     assert.equal(requestIndex,5);
     assert.deepEqual(problems,[]);
-    console.log("Installed WebView2 + Rust: synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas render. No real MAGPIE, signed update, or Win32 follow claim.");
+    console.log("CI-only, same-source WebView2 + Rust synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas render. No real MAGPIE, signed update, or Win32 follow claim.");
   } finally {
     if(app){await stop(app.proc,app.page);await app.browser.close().catch(()=>{});}
     fixture.closeAllConnections();
     if(fixture.listening) await new Promise(resolve=>fixture.close(resolve));
-    await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:250}).catch(()=>{});
   }
 }else{
-  throw Error("This native harness only accepts a GitHub-hosted Windows NSIS preview executable.");
+  throw Error("This native harness only accepts the separate GitHub-hosted Windows harness executable.");
 }
