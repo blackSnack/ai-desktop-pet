@@ -50,10 +50,18 @@ public static class PetHitTest {
   }
   [StructLayout(LayoutKind.Sequential)] public struct Input { public uint kind; public MouseInput mouse; }
   [DllImport("user32.dll")] public static extern uint SendInput(uint count, Input[] input, int bytes);
+  public static bool IsBelow(IntPtr surface, IntPtr target) {
+    // Owned popups (e.g. WebView2) may sit between these top-level windows.
+    // Prove ordering in the actual z-list, not immediate adjacency.
+    for (var h = GetWindow(surface, 2); h != IntPtr.Zero; h = GetWindow(h, 2)) {
+      if (h == target) return true;
+    }
+    return false;
+  }
   public static bool Click(Point p, IntPtr surface, IntPtr target) {
     Point actual; Rect rect;
     if (!SetCursorPos(p.x, p.y) || !GetCursorPos(out actual) || actual.x != p.x || actual.y != p.y
-      || !IsWindowVisible(surface) || !GetWindowRect(surface, out rect)
+      || !IsWindowVisible(surface) || !IsBelow(surface, target) || !GetWindowRect(surface, out rect)
       || actual.x < rect.left || actual.x >= rect.right || actual.y < rect.top || actual.y >= rect.bottom)
       return false;
     var hit = GetAncestor(WindowFromPhysicalPoint(actual), 2);
@@ -173,7 +181,7 @@ try {
     # yield a false green. A visible magenta synthetic sprite pixel excludes a
     # pass when transparency styling accidentally blanks the whole pet.
     $below = [PetHitTest]::GetWindow($overlay, 2)
-    $passed = $below -eq $canary.Handle
+    $passed = [PetHitTest]::IsBelow($overlay,$canary.Handle)
     $probes = @()
     # Upper blank corner and center of the sprite's draw box (x=78,y=97
     # at 156x144), across the dedicated top-level pet window.
@@ -194,7 +202,8 @@ try {
       if ($positions.Count -eq 0) {
         if (!($rgb.G -ge 165 -and $rgb.R -le 70 -and $rgb.B -le 110)) { $passed = $false }
       } else {
-        if (!($rgb.R -ge 175 -and $rgb.G -le 110 -and $rgb.B -ge 130)) { $passed = $false }
+        # The two animation frames use distinct, fully opaque synthetic colors.
+        if (!($rgb.R -in 34,218 -and $rgb.G -eq 71 -and $rgb.B -eq 181)) { $passed = $false }
       }
       $positions += $p
     }
