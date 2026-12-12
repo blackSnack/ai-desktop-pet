@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI 桌宠</title><link rel="stylesheet" href="/src/shell.css"></head>
+<body>
+  <main>
+    <header><span id="scene-label">AI 桌宠 · 合成演示素材</span><button id="open-wizard" type="button">创角</button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="open-updates" type="button" aria-haspopup="dialog">更新</button><button id="close" type="button" aria-label="退出">×</button></header>
+    <canvas id="stage" aria-label="宠物动作区域"></canvas>
+    <footer><output id="pose" role="status">待机</output><span>点击摸头 · 按住拖拽</span></footer>
+  </main>
+  <dialog id="wizard" aria-labelledby="wizard-title">
+    <article>
+      <h2 id="wizard-title">创角引导</h2>
+      <p id="wizard-mode" class="wizard-note" role="status">演示模式：候选和动作是内置素材，不会调用网关。试播只在本次会话，不保存到磁盘。</p>
+      <details>
+        <summary>设置 MAGPIE 或自定义网关</summary>
+        <form id="image-profile">
+          <label for="profile-protocol">图像协议</label>
+          <select id="profile-protocol"><option value="magpie" selected>MAGPIE 图片编辑（JSON）</option><option value="openai">OpenAI 兼容图片编辑</option><option value="gemini">Gemini 原生图片输出</option></select>
+          <label for="profile-root">网关 API 基址（含版本段或代理前缀）</label>
+          <input id="profile-root" required maxlength="2048" placeholder="http://127.0.0.1:8080/v1" type="url">
+          <label for="profile-model">图像模型标识</label>
+          <input id="profile-model" required maxlength="128" spellcheck="false" value="gflow/nano3">
+          <small>MAGPIE 默认候选；请按实际网关中的模型标识修正。</small>
+          <label for="profile-key">临时凭据（如网关需要）</label>
+          <input id="profile-key" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
+          <label class="wizard-check"><input id="profile-http" type="checkbox">允许对此私有 IP 明文 HTTP 发送所选图片（不发送凭据）</label>
+          <label class="wizard-check"><input id="profile-consent" type="checkbox" required>我知道点“生成”会将预览的图片发给此网关，而且可能计费</label>
+          <button type="submit" id="profile-apply">应用到本次会话</button>
+          <button type="button" id="profile-demo">清除网关，回到演示</button>
+          <output id="profile-status" aria-live="polite"></output>
+        </form>
+      </details>
+      <h3>1. 选择两张参考图</h3>
+      <div class="wizard-grid">
+        <section>
+          <label for="ref-threeView">三视图拼图</label>
+          <input id="ref-threeView" type="file" accept="image/png,image/jpeg,image/webp">
+          <img id="preview-threeView" alt="三视图拼图预览" hidden>
+          <output id="detail-threeView" aria-live="polite">未选择</output>
+        </section>
+        <section>
+          <label for="ref-front">独立正视图</label>
+          <input id="ref-front" type="file" accept="image/png,image/jpeg,image/webp">
+          <img id="preview-front" alt="独立正视图预览" hidden>
+          <output id="detail-front" aria-live="polite">未选择</output>
+        </section>
+      </div>
+      <h3>2. 预览并确认母版</h3>
+      <section>
+        <img id="master-preview" alt="母版候选预览" hidden>
+        <output id="master-status" aria-live="polite">待处理</output>
+        <button id="master-generate" type="button">加载母版演示</button>
+        <button id="master-accept" type="button">确认母版</button>
+        <button id="master-discard" type="button" hidden>丢弃候选</button>
+      </section>
+      <h3>3. 逐项预览、重试和确认动作</h3>
+      <div id="action-list" class="wizard-grid"></div>
+      <div class="wizard-actions">
+        <button id="wizard-publish" type="button">装到窗口试播</button>
+        <button id="wizard-cancel-job" type="button" hidden>取消当前操作</button>
+        <button id="wizard-reset" type="button">清空本次创角</button>
+        <button id="wizard-load-package" type="button">读取上次保存</button>
+        <button id="wizard-close" type="button">关闭</button>
+      </div>
+      <output id="wizard-save-status" aria-live="polite"></output>
+    </article>
+  </dialog>
+  <dialog id="updates-panel" aria-labelledby="updates-title">
+    <article>
+      <h2 id="updates-title">版本与更新</h2>
+      <p>当前版本：<output id="installed-app-version">未读取</output></p>
+      <output id="updates-status" role="status">准备中…</output>
+      <pre id="updates-notes" aria-label="版本变更" hidden></pre>
+      <div class="wizard-actions">
+        <button id="updates-check" type="button" disabled>检查更新</button>
+        <button id="updates-install" type="button" hidden>下载并安装（将重启）</button>
+        <button id="updates-close" type="button">关闭</button>
+      </div>
+    </article>
+  </dialog>
+  <script type="module" src="/src/shell.ts"></script>
+</body></html>
