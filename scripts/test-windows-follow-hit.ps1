@@ -26,6 +26,18 @@ public static class PetHitTest {
   [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr h, int index);
   [DllImport("user32.dll")] public static extern int SetWindowLongW(IntPtr h, int index, int style);
   [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint which);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
+  [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window,IntPtr dc);
+  [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dest,int dx,int dy,int width,int height,IntPtr src,int sx,int sy,uint flags);
+  public static bool CopyComposedPixel(IntPtr dest, Point point) {
+    var src = GetDC(IntPtr.Zero);
+    if (src == IntPtr.Zero) return false;
+    // Include layered windows: managed CopyFromScreen defaults to SRCCOPY,
+    // which alone can omit the very overlay this test is trying to prove visible.
+    try { return BitBlt(dest,0,0,1,1,src,point.x,point.y,0x40CC0020u); }
+    finally { ReleaseDC(IntPtr.Zero,src); }
+  }
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder text, int length);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
@@ -68,6 +80,8 @@ public static class PetHitTest {
   }
 }
 "@
+$oldDpi = [PetHitTest]::SetThreadDpiAwarenessContext([IntPtr](-4))
+if ($oldDpi -eq [IntPtr]::Zero) { throw "Cannot use physical Windows coordinates on this hosted runner" }
 $overlay = [PetHitTest]::Find($PetProcessId)
 if ($Expected -eq 'inactive') {
   if ($overlay -ne [IntPtr]::Zero) { throw 'Unexpected pet overlay visible when stopped or on startup' }
@@ -125,7 +139,10 @@ try {
       $p.y = $rect.top + [int]($height*$sample.y)
       $hwnd = [PetHitTest]::WindowFromPhysicalPoint($p)
       if ([PetHitTest]::GetAncestor($hwnd, 2) -ne $canary.Handle) { $passed = $false }
-      $screen.CopyFromScreen($p.x,$p.y,0,0,$pixel.Size)
+      $dest = $screen.GetHdc()
+      try {
+        if (-not [PetHitTest]::CopyComposedPixel($dest,$p)) { throw "Cannot read synthetic desktop test pixel" }
+      } finally { $screen.ReleaseHdc($dest) }
       $rgb = $pixel.GetPixel(0,0)
       if ($positions.Count -eq 0) {
         if (!($rgb.G -ge 165 -and $rgb.R -le 70 -and $rgb.B -le 110)) { $passed = $false }

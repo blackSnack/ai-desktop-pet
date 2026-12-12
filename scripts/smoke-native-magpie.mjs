@@ -3,12 +3,13 @@ import { execFile, spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
-import { dirname, isAbsolute, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { chromium } from "playwright";
+import { harnessBrowserArgs } from "./native-magpie-harness-config.mjs";
 
 const sig = Buffer.from([137,80,78,71,13,10,26,10]);
 function chunk(name, data) {
@@ -205,6 +206,10 @@ async function start(binary,port) {
   for (const name of ["WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER","WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]) {
     delete env[name];
   }
+  // Test child only. A window-specific additionalBrowserArgs option cannot
+  // be mixed with the dynamic overlay in the shared Windows browser.
+  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=harnessBrowserArgs(port);
+  env.WEBVIEW2_USER_DATA_FOLDER=join(dirname(dirname(dirname(binary))),"webview-profile");
   const proc=spawn(binary,[],{cwd:dirname(binary),stdio:"ignore", windowsHide:false, env});
   let error;
   proc.on("error", err=>{error=err;});
