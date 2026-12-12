@@ -18,3 +18,8 @@
 正式安装器须在同一锁版本下：① 复核两份报告并完成手工合并的 NSIS、其他原生组件版权和 NOTICE；② 把审核通过的用户可访问完整声明放入 Vite 本地资源及可单独阅读的安装资源/发布附件；③ 同一 signed release build 校验 notice 摘要及许可证文件不为空，Windows 实点检查安装后可离线打开；④ 仅对安装器产生的真实候选开启签名。作为隔离的出包门禁实现，不让签名/发布权限进入清单生成 job。
 
 参考：[cargo-about 目标与策略](https://embarkstudios.github.io/cargo-about/cli/generate/config.html) · [ring 发布包声明](https://docs.rs/crate/ring/0.17.14/source/LICENSE) · [SQLite public domain](https://www.sqlite.org/copyright.html) · [NSIS 许可证](https://nsis.sourceforge.io/License) · [Microsoft WebView2 分发](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。
+
+## 已跑的 Windows 证据
+
+- Run [48996433454](https://github.com/blackSnack/ai-desktop-pet/actions/runs/48996433454) 在 Windows 2025 runner 按锁获取 36 个 npm 条目和 334 个 Windows Cargo 候选。生产 Vite 构建观察到 10 个包模块类别、1 个生成辅助模块；无未映射的 `node_modules` 路径。缺上游根目录原文的三个 npm 候选在该次 Vite 模块收集结果均未出现：`@lit-labs/ssr-dom-shim@1.6.0`、`@parse5/tools@0.3.0`、`data-uri-to-buffer@4.0.1`。仍应另验公共静态文件、CSS 和构建工具注入代码；该结果不清除所有三方义务。
+- 同一运行确认五个 MPL-2.0 原生图候选：`cssparser@0.38.0`、`cssparser-macros@0.7.1`、`dtoa-short@0.3.5`、`option-ext@0.2.0`、`selectors@0.41.0`。归类报告用于区分运行时路径和构建/宏路径，两者均需结合同版本成品排查。若实际分发 MPL 覆盖代码，明确每个未修改覆盖包的精确发行源和可取得方式，保留其声明。不要因项目根 MIT 宽泛移除 MPL 部分的义务。见 [Mozilla MPL 2.0](https://www.mozilla.org/en-US/MPL/2.0/) 第 3.2 条及 [FAQ Q8](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)。
