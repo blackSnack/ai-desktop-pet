@@ -39,6 +39,24 @@ export function overlay(mode, version, pubkey) {
   };
 }
 
+export const windowsNoticeNames = Object.freeze([
+  'README.txt', 'frontend.txt', 'mpl-source.txt', 'nsis-copying.txt', 'nsis-plugin.txt',
+  'ring-LICENSE-BoringSSL.txt', 'ring-LICENSE-other-bits.txt', 'ring-LICENSE.txt', 'rust.txt',
+]);
+
+async function reviewedWindowsBundle(config) {
+  const root = path.join('src-tauri','release-notices');
+  const actual = await fs.readdir(root);
+  checked(actual.sort().join('\n') === [...windowsNoticeNames].sort().join('\n'), 'Review the exact generated notice set.');
+  const resources = {};
+  for (const name of windowsNoticeNames) {
+    const file = await fs.lstat(path.join(root,name));
+    checked(file.isFile() && !file.isSymbolicLink() && file.size > 0 && file.size <= 8 * 1024 * 1024, 'Invalid notice resource.');
+    resources['release-notices/'+name] = 'notices/'+name;
+  }
+  return {...config, bundle: {...config.bundle, resources, windows:{nsis:{compression:'zlib'}}}};
+}
+
 export function checkSignatureVersion(signature, version) {
   const lines = decode(signature).trimEnd().split(/\r?\n/);
   const fields = lines[2]?.startsWith('trusted comment: ') ? lines[2].slice(17).split('\t') : [];
@@ -230,11 +248,13 @@ async function publish(directory) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  const [command, mode, output] = process.argv.slice(2);
+  const [command, mode, output, noticeOption] = process.argv.slice(2);
   if (command === 'version') console.log(versionFor(process.env.GITHUB_RUN_NUMBER));
   else if (command === 'config') {
     const version = mode === 'signed' ? versionFor(process.env.GITHUB_RUN_NUMBER) : null;
-    await writeJson(output,overlay(mode,version,process.env.TAURI_UPDATER_PUBLIC_KEY?.trim()));
+    const config = overlay(mode,version,process.env.TAURI_UPDATER_PUBLIC_KEY?.trim());
+    checked(!noticeOption || noticeOption === 'bundled-notices', 'Unknown installer notice mode.');
+    await writeJson(output,noticeOption ? await reviewedWindowsBundle(config) : config);
   } else if (command === 'stage') await stage(mode, output);
   else if (command === 'publish') await publish(mode);
   else throw new Error('Unknown release command.');
