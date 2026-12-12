@@ -14,6 +14,8 @@ public static class PetTrayProof {
  [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x,y; public uint data, flags, time; public UIntPtr extra; }
  [StructLayout(LayoutKind.Sequential)] struct Input { public uint kind; public Mouse mouse; }
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern IntPtr WindowFromPhysicalPoint(Point p);
+ [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd,uint flag);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hwnd,System.Text.StringBuilder buffer,int n);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
@@ -61,6 +63,29 @@ function Click-Control($Element,[bool]$Right=$false) {
   for($i=0;$hit -and $i -lt 12;$i++){
     if([Windows.Automation.Automation]::Compare($Element,$hit)){$same=$true;break}
     $hit=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+  }
+  if(!$same -and $Right -and $Element.Current.Name -ceq 'AI 桌宠' -and
+      $Element.Current.ProcessId -in $explorer){
+    # The legacy shell toolbar can report the parent HWND rather than the
+    # individual button at a point. Require both the named icon rectangle
+    # and direct Win32 confirmation that the hit belongs to this taskbar.
+    $rect=$Element.Current.BoundingRectangle
+    if(!$rect.IsEmpty -and $rect.Contains($point)){
+      $pixel=[PetTrayProof+Point]::new()
+      $pixel.X=[int]$point.X; $pixel.Y=[int]$point.Y
+      $target=[PetTrayProof]::WindowFromPhysicalPoint($pixel)
+      if($target){
+        $top=[PetTrayProof]::GetAncestor($target,2)
+        [uint32]$hitPid=0
+        [void][PetTrayProof]::GetWindowThreadProcessId($top,[ref]$hitPid)
+        $class=[Text.StringBuilder]::new(192)
+        [void][PetTrayProof]::GetClassNameW($top,$class,$class.Capacity)
+        $same=$hitPid -in $explorer -and $class.ToString() -cin @(
+          'Shell_TrayWnd','Shell_SecondaryTrayWnd','NotifyIconOverflowWindow',
+          'TopLevelWindowForOverflowXamlIsland')
+        if(!$same){Write-Host "Explorer tray hit withheld: window class $class, shell owner $($hitPid -in $explorer)"}
+      }
+    }
   }
   if(!$same){throw "Click would reach a different control; input withheld for $($Element.Current.Name) at $($point.X),$($point.Y)"}
   [PetTrayProof]::Click([int]$point.X,[int]$point.Y,$Right)
