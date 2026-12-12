@@ -35,6 +35,9 @@ jobs:
           $evidence = Join-Path $env:RUNNER_TEMP 'pet-license-evidence'
           node scripts/windows-license-inventory.mjs $evidence $graph
           node scripts/windows-frontend-modules.mjs (Join-Path $evidence 'vite-production-modules.json')
+          $renderer = Get-Content -Raw -LiteralPath (Join-Path $evidence 'vite-production-modules.json') | ConvertFrom-Json
+          $renderer.packageModules.PSObject.Properties.Name | Sort-Object | ForEach-Object { Write-Output ("Emitted frontend class: " + $_) }
+          $renderer.virtualModules | Sort-Object | ForEach-Object { Write-Output ("Emitted virtual helper: " + $_) }
           "Commit: $env:GITHUB_SHA" | Set-Content (Join-Path $evidence 'source.txt') -Encoding utf8
           "Report: dependency/notice candidates only; not a license acceptance or installer certificate." | Add-Content (Join-Path $evidence 'source.txt') -Encoding utf8
       - name: Collect native license candidate texts from pinned cargo-about
