@@ -45,7 +45,17 @@ function Get-UiNamed([string[]]$Names,[int[]]$Pids) {
 }
 function Click-Control($Element,[bool]$Right=$false) {
   $point=[Windows.Point]::new(0.0,0.0)
-  if(!$Element.TryGetClickablePoint([ref]$point)){throw "No click point for $($Element.Current.Name)"}
+  if(!$Element.TryGetClickablePoint([ref]$point)){
+    # Some Explorer providers expose a visible rectangle but no clickable point.
+    # Only use its center if the same UIA hit-test below verifies the target.
+    $rect=$Element.Current.BoundingRectangle
+    if($Element.Current.IsOffscreen -or $rect.IsEmpty -or $rect.Width -lt 2 -or $rect.Height -lt 2){
+      throw "No visible click area for $($Element.Current.Name)"
+    }
+    $point=[Windows.Point]::new(
+      [Math]::Round($rect.X+$rect.Width/2),
+      [Math]::Round($rect.Y+$rect.Height/2))
+  }
   $hit=[Windows.Automation.AutomationElement]::FromPoint($point)
   $same=$false
   for($i=0;$hit -and $i -lt 12;$i++){
