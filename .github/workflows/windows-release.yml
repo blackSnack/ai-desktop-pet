@@ -120,7 +120,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 35
     outputs:
-      ready: ${{ steps.gate.outputs.ready }}
+      ready: ${{ steps.smoke.outputs.ready }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
       installer_digest: ${{ steps.smoke.outputs.installer_digest }}
@@ -180,6 +180,7 @@ jobs:
           ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory $handoff -VerifyBundledNotices -ReleaseCandidate
           $digest = (Get-FileHash (Join-Path $handoff 'ai-desktop-pet-windows-x64-setup.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
           "installer_digest=$digest" >> $env:GITHUB_OUTPUT
+          "ready=true" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload
         if: steps.gate.outputs.ready == 'true' && steps.smoke.outcome == 'success'
