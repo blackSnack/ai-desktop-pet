@@ -44,6 +44,13 @@ await copyFile(join(evidence, 'cargo-candidate-notices.txt'), join(target, 'rust
 await copyFile(nsisCopying, join(target, 'nsis-copying.txt'));
 const pluginHash = '83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96';
 assert.equal(sha(await readFile(pluginArchive)), pluginHash);
+const pluginDir = join(process.env.RUNNER_TEMP, 'notice-nsis-plugin-legal');
+const pluginNotices = (await readdir(pluginDir, { withFileTypes: true }))
+  .filter(x => x.isFile() && /^[A-Za-z0-9._-]+\.txt$/.test(x.name)).map(x => x.name).sort();
+assert.ok(pluginNotices.length >= 7 && pluginNotices.includes('provenance.txt'));
+await writeFile(join(target, 'nsis-plugin.txt'),
+  (await Promise.all(pluginNotices.map(async name => '==== '+name+' ====\n'+await read(join(pluginDir,name))))).join('\n\n'));
+
 
 const rawLock = await read('src-tauri/Cargo.lock');
 const inventory = await parse(join(evidence, 'dependency-inventory.json'));
@@ -60,7 +67,7 @@ for (const { name, version } of mpl) {
 }
 await writeFile(join(target, 'mpl-source.txt'), source);
 await writeFile(join(target, 'README.txt'), 'Windows notice preflight; NOT a release clearance or distributable package.\n'
-  +'See frontend.txt, rust.txt, nsis-copying.txt and mpl-source.txt in this directory.\n'
-  +'NSIS 3.13 uses zlib in this test. Installer plugin nsis_tauri_utils v0.6.1 binary provenance is unresolved: primary SHA256 '
-  +pluginHash+' is pinned, but exact linked crate sources/notices are not established. Do not distribute.\n'
+  +'See frontend.txt, rust.txt, nsis-copying.txt, nsis-plugin.txt and mpl-source.txt in this directory.\n'
+  +'NSIS 3.13 uses zlib in this test. Installer plugin nsis_tauri_utils v0.6.1 binary is pinned (ZIP SHA256 '
+  +pluginHash+'); exact publisher dependency evidence and primary notices appear in nsis-plugin.txt. Do not distribute this test build.\n'
   +'Windows WebView2 is acquired via Tauri default download bootstrapper, not a local fixed runtime payload.\n');
