@@ -53,7 +53,8 @@ public static class PetHitTest {
   public static bool IsBelow(IntPtr surface, IntPtr target) {
     // Owned popups (e.g. WebView2) may sit between these top-level windows.
     // Prove ordering in the actual z-list, not immediate adjacency.
-    for (var h = GetWindow(surface, 2); h != IntPtr.Zero; h = GetWindow(h, 2)) {
+    var h = GetWindow(surface, 2);
+    for (var traversed = 0; traversed < 128 && h != IntPtr.Zero; ++traversed, h = GetWindow(h, 2)) {
       if (h == target) return true;
     }
     return false;
