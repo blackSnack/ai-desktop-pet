@@ -1,0 +1,110 @@
+name: Windows notice install preflight
+
+on:
+  push:
+    branches: [ci/windows-notices-preflight]
+    paths: ['.github/workflows/windows-notices-preflight.yml', 'scripts/stage-windows-notice-preflight.mjs', 'scripts/prepare-pinned-nsis.ps1']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    if: github.repository == 'blackSnack/ai-desktop-pet' && github.ref == 'refs/heads/ci/windows-notices-preflight'
+    runs-on: windows-2025
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Fetch and inventory reviewed locked dependencies only
+        id: inventory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-msvc
+          npm ci --ignore-scripts --no-audit --no-fund
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+          $graph = Join-Path $env:RUNNER_TEMP 'cargo-windows-resolve.json'
+          cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml > $graph
+          $evidence = Join-Path $env:RUNNER_TEMP 'pet-license-evidence'
+          node scripts/windows-license-inventory.mjs $evidence $graph
+          node scripts/windows-frontend-modules.mjs (Join-Path $evidence 'vite-production-modules.json')
+          $renderer = Get-Content -Raw -LiteralPath (Join-Path $evidence 'vite-production-modules.json') | ConvertFrom-Json
+          $renderer.packageModules.PSObject.Properties.Name | Sort-Object | ForEach-Object { Write-Output ("Emitted frontend class: " + $_) }
+          $renderer.virtualModules | Sort-Object | ForEach-Object { Write-Output ("Emitted virtual helper: " + $_) }
+          "Commit: $env:GITHUB_SHA" | Set-Content (Join-Path $evidence 'source.txt') -Encoding utf8
+          "Report: dependency/notice candidates only; not a license acceptance or installer certificate." | Add-Content (Join-Path $evidence 'source.txt') -Encoding utf8
+      - name: Collect native license candidate texts from pinned cargo-about
+        id: native
+        if: steps.inventory.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = Join-Path $env:RUNNER_TEMP 'cargo-about-0.9.3'
+          New-Item -ItemType Directory -Path $tool | Out-Null
+          $archive = Join-Path $tool 'cargo-about.tgz'
+          curl.exe --proto '=https' --proto-redir '=https' --max-time 120 --fail --silent --show-error --location 'https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-pc-windows-msvc.tar.gz' -o $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ine '9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02') {
+            throw 'cargo-about binary archive digest mismatch'
+          }
+          tar -xzf $archive -C $tool
+          $executables = @(Get-ChildItem -LiteralPath $tool -Recurse -File -Filter 'cargo-about.exe')
+          if ($executables.Count -ne 1) { throw 'Expected one pinned cargo-about executable' }
+          $env:PATH = $executables[0].Directory.FullName + [IO.Path]::PathSeparator + $env:PATH
+          cargo about --version
+          $evidence = Join-Path $env:RUNNER_TEMP 'pet-license-evidence'
+          cargo about generate --fail --locked --offline --manifest-path src-tauri/Cargo.toml --config src-tauri/about.toml --output-file (Join-Path $evidence 'cargo-candidate-notices.txt') scripts/windows-cargo-license-notice.hbs
+      - name: Stage actual local notices and compile isolated unsigned NSIS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/prepare-pinned-nsis.ps1
+          $evidence = Join-Path $env:RUNNER_TEMP 'pet-license-evidence'
+          node scripts/stage-windows-notice-preflight.mjs $evidence (Join-Path $env:NSIS_PATH 'COPYING') (Join-Path $env:RUNNER_TEMP 'notice-nsis-plugin.zip')
+          $root = Join-Path $env:RUNNER_TEMP 'notice-preview'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $config = Join-Path $root 'unsigned.json'
+          $resources = @{}
+          Get-ChildItem -LiteralPath 'src-tauri/ci-notices' -File | ForEach-Object {
+            $resources['ci-notices/' + $_.Name] = 'notices/' + $_.Name
+          }
+          @{
+            bundle = @{
+              active = $true; targets = @('nsis'); createUpdaterArtifacts = $false
+              resources = $resources; windows = @{ nsis = @{ compression = 'zlib' } }
+            }
+          } | ConvertTo-Json -Depth 7 | Set-Content $config -Encoding utf8
+          $env:CARGO_NET_OFFLINE = 'true'
+          $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+          $env:PET_SIGNED_UPDATER = '0'
+          & ./node_modules/.bin/tauri.cmd build --ci --bundles nsis --config $config -- --locked
+          $installers = @(Get-ChildItem (Join-Path $env:CARGO_TARGET_DIR 'release/bundle/nsis') -File -Filter '*_x64-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one unsigned NSIS installer' }
+          $exe = Join-Path $root 'ai-desktop-pet-unsigned-preview-windows-x64.exe'
+          Move-Item -LiteralPath $installers[0].FullName -Destination $exe
+          @{
+            mode = 'preview'; sha = $env:GITHUB_SHA
+            digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+            signatureSha256 = $null
+          } | ConvertTo-Json | Set-Content (Join-Path $root 'package-provenance.json') -Encoding utf8
+          ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory $root
+          $located = @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'pet-install-smoke-*')
+          if ($located.Count -ne 1) { throw 'Expected one verified install' }
+          $installed = Join-Path $located[0].FullName 'install/notices'
+          foreach ($src in (Get-ChildItem -LiteralPath 'src-tauri/ci-notices' -File)) {
+            $binaryLocal = Join-Path $installed $src.Name
+            if ((Get-FileHash -LiteralPath $binaryLocal -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $src.FullName -Algorithm SHA256).Hash) {
+              throw "Installed notice differs: $($src.Name)"
+            }
+            "Installed notice byte verified: notices/$($src.Name)" >> $env:GITHUB_STEP_SUMMARY
+          }
+          'Preflight only. No package uploaded, no release/signing state changed; NSIS plugin provenance remains unresolved.' >> $env:GITHUB_STEP_SUMMARY
