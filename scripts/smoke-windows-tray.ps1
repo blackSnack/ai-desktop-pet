@@ -62,7 +62,7 @@ function Click-Control($Element,[bool]$Right=$false) {
     if([Windows.Automation.Automation]::Compare($Element,$hit)){$same=$true;break}
     $hit=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
   }
-  if(!$same){throw 'Click would reach a different control; input withheld'}
+  if(!$same){throw "Click would reach a different control; input withheld for $($Element.Current.Name) at $($point.X),$($point.Y)"}
   [PetTrayProof]::Click([int]$point.X,[int]$point.Y,$Right)
 }
 $explorer=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object SessionId -eq $App.SessionId|Select-Object -ExpandProperty Id)
@@ -99,7 +99,14 @@ function Open-TrayMenu {
   $icon=Get-UiNamed @('AI 桌宠') $explorer
   if(!$icon){
     $overflow=Await { Get-ExplorerOverflow } 'Explorer overflow in the real Explorer taskbar'
-    Click-Control $overflow
+    # Only the OS overflow precondition uses Invoke. The pet tray icon and
+    # every app menu command below must still receive a verified native click.
+    $invoke=$null
+    if($overflow.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){
+      ([Windows.Automation.InvokePattern]$invoke).Invoke()
+    }else{
+      Click-Control $overflow
+    }
     $icon=Await { Get-UiNamed @('AI 桌宠') $explorer } 'AI 桌宠 Explorer notification icon'
   }
   Click-Control $icon $true
