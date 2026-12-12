@@ -2,10 +2,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{imageops, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use pet_gateway::{GenerateRequest, Gateway, GatewayError, ImageMedia, ReferenceImage, TransportPolicy};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
+use crate::package_store::{OwnedAssetPack, Store};
 
 const MAX_REFERENCE: usize = 8 * 1024 * 1024;
 const MAX_INPUT_SIDE: u32 = 4096;
@@ -33,7 +34,7 @@ pub struct WireImage { mime_type: String, data: String }
 #[serde(rename_all = "camelCase")]
 pub struct ReferencePair { three_view: WireImage, front: WireImage }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 pub enum Action { Idle, Walk, Petted, Lifted }
 
@@ -63,12 +64,33 @@ struct Session {
     pending: Option<Master>,
     accepted: Option<Master>,
     attempts: u32,
+    publishing: bool,
     issued: HashSet<String>,
     cancelled_early: VecDeque<String>,
+    action_candidates: BTreeMap<Action, ActionFrames>,
+    approved_actions: BTreeMap<Action, ActionFrames>,
 }
 struct Active { ticket: String, cancelled: bool }
 #[derive(Clone)]
 struct Master { id: String, frame: Arc<Vec<u8>> }
+#[derive(Clone)]
+struct ActionFrames { id: String, identity: String, frames: Arc<Vec<Vec<u8>>> }
+
+#[derive(Deserialize)]
+pub struct ApprovedActions { idle: String, walk: String, petted: String, lifted: String }
+impl ApprovedActions {
+    fn entries(&self) -> [(Action, &str); 4] {
+        [(Action::Idle, &self.idle), (Action::Walk, &self.walk), (Action::Petted, &self.petted), (Action::Lifted, &self.lifted)]
+    }
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedNativePackage {
+    version: String,
+    restored_previous: bool,
+    actions: BTreeMap<String, Vec<String>>,
+}
+
 
 impl Native {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Session>> {
@@ -78,7 +100,7 @@ impl Native {
         // Renderer supplies correlation only, not a URL, a filesystem path or a prompt.
         if !valid_ticket(ticket) { return Err("invalid-ticket"); }
         let mut state = self.lock()?;
-        if state.active.is_some() { return Err("busy"); }
+        if state.active.is_some() || state.publishing { return Err("busy"); }
         if state.issued.contains(ticket) || state.cancelled_early.iter().any(|id| id == ticket) { return Err("cancelled"); }
         if state.attempts >= REQUEST_CAP { return Err("session-limit"); }
         let profile = state.profile.clone().ok_or("profile-missing")?;
@@ -118,20 +140,24 @@ pub fn set_image_profile(state: State<'_, Native>, profile: ProfileInput) -> Res
         else { TransportPolicy::HttpsOrLoopback };
     let gateway = Gateway::new(&api_root, protocol, &model, credential.as_deref(), policy).map_err(classify)?;
     let mut session = state.lock()?;
-    if session.active.is_some() { return Err("busy"); }
+    if session.active.is_some() || session.publishing { return Err("busy"); }
     session.profile = Some(Arc::new(gateway));
     session.pending = None;
     session.accepted = None;
+    session.action_candidates.clear();
+    session.approved_actions.clear();
     Ok(())
 }
 
 #[tauri::command]
 pub fn clear_image_profile(state: State<'_, Native>) -> Result<()> {
     let mut session = state.lock()?;
-    if session.active.is_some() { return Err("busy"); }
+    if session.active.is_some() || session.publishing { return Err("busy"); }
     session.profile = None;
     session.accepted = None;
     session.pending = None;
+    session.action_candidates.clear();
+    session.approved_actions.clear();
     Ok(())
 }
 
@@ -155,9 +181,11 @@ pub fn abort_image_job(state: State<'_, Native>, ticket: String) -> Result<()> {
 pub fn confirm_native_master(state: State<'_, Native>, candidate_id: String) -> Result<()> {
     if candidate_id.len() > 64 { return Err("invalid-ticket"); }
     let mut session = state.lock()?;
-    if session.active.is_some() { return Err("busy"); }
+    if session.active.is_some() || session.publishing { return Err("busy"); }
     if session.pending.as_ref().is_none_or(|m| m.id != candidate_id) { return Err("candidate-stale"); }
     session.accepted = session.pending.take();
+    session.action_candidates.clear();
+    session.approved_actions.clear();
     Ok(())
 }
 
@@ -198,6 +226,7 @@ pub async fn request_native_master(state: State<'_, Native>, ticket: String, ref
 #[tauri::command]
 pub async fn request_native_action(state: State<'_, Native>, ticket: String, master_id: String, action: Action) -> Result<Candidate> {
     let (gateway, master) = state.begin(&ticket, Some(&master_id))?;
+    state.lock()?.action_candidates.remove(&action);
     let result = async {
         let master = master.ok_or("master-not-confirmed")?;
         if state.lock()?.active.as_ref().is_some_and(|x| x.cancelled) { return Err("cancelled"); }
@@ -207,11 +236,74 @@ pub async fn request_native_action(state: State<'_, Native>, ticket: String, mas
         tauri::async_runtime::spawn_blocking(move || inspected_frames(&generated.bytes, generated.media, matches!(action, Action::Walk)))
             .await.map_err(|_| "decode-error")?
     }.await;
-    Ok(state.complete(&ticket, result, |_, _| {})?.into_candidate(ticket))
+    let reviewed = state.complete(&ticket, result, |session, preview| {
+        if let Preview::Usable(frames) = preview {
+            session.action_candidates.insert(action, ActionFrames {
+                id: ticket.clone(), identity: master_id, frames: Arc::new(frames.clone()),
+            });
+        }
+    })?;
+    Ok(reviewed.into_candidate(ticket))
+}
+
+#[tauri::command]
+pub fn confirm_native_action(state: State<'_, Native>, candidate_id: String, action: Action) -> Result<()> {
+    if !valid_ticket(&candidate_id) { return Err("invalid-ticket"); }
+    let mut session = state.lock()?;
+    if session.active.is_some() || session.publishing || session.pending.is_some() { return Err("busy"); }
+    let master = session.accepted.as_ref().ok_or("master-not-confirmed")?;
+    let candidate = session.action_candidates.get(&action)
+        .filter(|f| f.id == candidate_id && f.identity == master.id).ok_or("candidate-stale")?.clone();
+    session.action_candidates.remove(&action);
+    session.approved_actions.insert(action, candidate);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn publish_native_package(app: AppHandle, state: State<'_, Native>, master_id: String, clip_ids: ApprovedActions) -> Result<String> {
+    let root = app.path().app_data_dir().map_err(|_| "storage-unavailable")?;
+    let (master, actions) = {
+        let mut session = state.lock()?;
+        if session.active.is_some() || session.publishing || session.pending.is_some() { return Err("busy"); }
+        let master = session.accepted.as_ref().filter(|m| m.id == master_id).ok_or("master-not-confirmed")?.clone();
+        let mut actions = BTreeMap::new();
+        for (action, candidate_id) in clip_ids.entries() {
+            let frame = session.approved_actions.get(&action)
+                .filter(|a| a.id == candidate_id && a.identity == master.id).ok_or("candidate-stale")?;
+            actions.insert(action.id(), frame.frames.clone());
+        }
+        session.publishing = true;
+        (master, actions)
+    };
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let pack = OwnedAssetPack {
+            identity: &master.id,
+            master: master.frame.as_slice(),
+            actions: actions.iter().map(|(id, clip)| (*id, clip.as_slice())).collect(),
+        };
+        Store::open(&root)?.publish(pack)
+    }).await.map_err(|_| "storage-unavailable");
+    state.lock()?.publishing = false;
+    outcome?
+}
+
+#[tauri::command]
+pub async fn load_native_package(app: AppHandle) -> Result<Option<LoadedNativePackage>> {
+    let root = app.path().app_data_dir().map_err(|_| "storage-unavailable")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(pack) = Store::open(&root)?.load()? else { return Ok(None); };
+        let actions = pack.actions.into_iter().map(|(id, frames)| {
+            (id, frames.iter().map(|f| STANDARD.encode(f)).collect())
+        }).collect();
+        Ok(Some(LoadedNativePackage { version: pack.version, restored_previous: pack.restored_previous, actions }))
+    }).await.map_err(|_| "storage-unavailable")?
 }
 
 const MASTER_PROMPT: &str = "The first image is a three-view reference and the second is the same pet's front view. Create exactly one standing full-body realistic desktop pet, preserve face, species, markings and proportions. No text, floor, shadow, decor or props. Transparent RGBA PNG, with padding on all sides.";
 impl Action {
+    fn id(self) -> &'static str {
+        match self { Self::Idle => "idle", Self::Walk => "walk", Self::Petted => "petted", Self::Lifted => "lifted" }
+    }
     fn prompt(self) -> &'static str {
         match self {
             Self::Idle => "Use this exact confirmed pet as identity. One natural standing idle pose. Keep shape and markings, no shadows or floor. Full body, transparent RGBA PNG with padding.",

@@ -27,7 +27,7 @@ async function ready(overrides = {}) {
   assert.equal(await w.generateMaster(), true); assert.equal(await w.acceptMaster(), true); return w;
 }
 async function complete(w: Wizard) {
-  for (const id of requiredActions) { assert.equal(await w.generateAction(id), true); assert.equal(w.acceptAction(id), true); }
+  for (const id of requiredActions) { assert.equal(await w.generateAction(id), true); assert.equal(await w.acceptAction(id), true); }
 }
 test("double references required and confirmation gates actions", async () => {
   let sent = 0;
@@ -62,7 +62,7 @@ test("late result after cancel cannot replace newer action", async () => {
   const pending = w.generateAction("walk"); assert.equal(w.snapshot().busy, "walk");
   assert.equal(await w.generateAction("idle"), false);
   w.cancel(); assert.equal(w.snapshot().actions.walk.status, "cancelled");
-  assert.equal(await w.generateAction("walk"), true); assert.equal(w.acceptAction("walk"), true);
+  assert.equal(await w.generateAction("walk"), true); assert.equal(await w.acceptAction("walk"), true);
   settle({ candidateId: "late", actionId: "walk", identityVersion: 1, provenance: "synthetic", clip: { frames: ["bad"], fps: 1, loop: true }});
   assert.equal(await pending, false);
   assert.equal(w.snapshot().actions.walk.accepted?.candidateId, "walk");
@@ -101,7 +101,7 @@ test("rejects mismatched action, invalid clip and fake provenance", async () => 
   assert.equal(await w.generateAction("idle"), false); bad = "frames";
   assert.equal(await w.generateAction("idle"), false); bad = "source";
   assert.equal(await w.generateAction("idle"), false);
-  assert.equal(w.acceptAction("idle"), false);
+  assert.equal(await w.acceptAction("idle"), false);
 });
 test("native confirmation failures never unlock action generation", async () => {
   const w = new Wizard(bridge({ confirmMaster: async () => { throw new Error("not approved"); }}));
@@ -118,6 +118,27 @@ test("decoded but unusable previews cannot be accepted, old actions stay usable"
   assert.equal(await w.generateAction("petted"), false);
   assert.equal(w.snapshot().actions.petted.status, "quality");
   assert.ok(w.snapshot().actions.petted.candidate);
-  assert.equal(w.acceptAction("petted"), false);
+  assert.equal(await w.acceptAction("petted"), false);
   assert.deepEqual(w.acceptedClips(), before);
+});
+test("publishing submits only explicitly confirmed candidate IDs and keeps old in-memory set on write failure", async () => {
+  let shouldFail = true;
+  let called = 0;
+  let confirms: string[] = [];
+  const w = await ready({
+    async confirmAction(c) { confirms.push(c.candidateId); },
+    async publish(m,clips) {
+      called++; assert.equal(m.candidateId, "m");
+      assert.deepEqual(Object.values(clips).map(x=>x.candidateId), [...requiredActions]);
+      if (shouldFail) throw Error("disk");
+      return "p-test-native-123";
+    }
+  });
+  assert.equal(await w.publishCurrent(), undefined); assert.equal(called,0);
+  await complete(w); assert.deepEqual(confirms,[...requiredActions]);
+  const expected = w.acceptedClips();
+  await assert.rejects(w.publishCurrent(), /disk/);
+  assert.deepEqual(w.acceptedClips(),expected);
+  shouldFail = false;
+  assert.equal((await w.publishCurrent())?.version, "p-test-native-123");
 });

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { applyNativeProfile, clearNativeProfile, nativeImageBridge } from "../src/native-bridge.ts";
+import { applyNativeProfile, clearNativeProfile, nativeImageBridge, readNativePackage } from "../src/native-bridge.ts";
 import type { NativeInvoke, SessionProfile } from "../src/native-bridge.ts";
 
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=";
@@ -59,4 +59,37 @@ test("known quality rejection is preview-only and one attachment is enough for u
     identityVersion:1,actionId:"walk", signal:new AbortController().signal});
   assert.equal(x.clip.frames.length,1); assert.ok(x.qualityIssue?.includes("两张"));
   b.prune!(new Set());
+});
+
+test("stored package binds approved IDs only; reopen needs no model profile", async () => {
+  const calls: [string,Record<string,unknown>][] = [];
+  const b = nativeImageBridge(<T>(name: string,args: Record<string,unknown>) => {
+    calls.push([name,args]); return Promise.resolve((name === "publish_native_package" ? "p-2026-package-000" : undefined) as T);
+  });
+  const master = { candidateId:"m-approved",previewSrc:"blob:m",provenance:"gateway" as const };
+  const make = <A extends "idle" | "walk" | "petted" | "lifted">(actionId: A) => ({
+    candidateId:"approved-"+actionId, actionId, identityVersion:1, provenance:"gateway" as const,
+    clip:{frames:["blob:frame"],fps:1,loop:true}
+  });
+  const clips = {idle:make("idle"),walk:make("walk"),petted:make("petted"),lifted:make("lifted")};
+  await b.confirmAction!(clips.walk);
+  assert.equal(await b.publish!(master,clips),"p-2026-package-000");
+  assert.deepEqual(calls, [
+    ["confirm_native_action",{candidateId:"approved-walk",action:"walk"}],
+    ["publish_native_package",{masterId:"m-approved",clipIds:{idle:"approved-idle",walk:"approved-walk",petted:"approved-petted",lifted:"approved-lifted"}}]
+  ]);
+  let loadCalls = 0;
+  const read = await readNativePackage(<T>(name: string,args: Record<string,unknown>) => {
+    loadCalls++; assert.equal(name,"load_native_package");assert.deepEqual(args,{});
+    return Promise.resolve({version:"p-2026-package-000",restoredPrevious:true,actions:{idle:[pixel],walk:[pixel,pixel],petted:[pixel],lifted:[pixel]}} as T);
+  });
+  assert.equal(loadCalls,1); assert.equal(read?.restoredPrevious,true);
+  assert.equal(read?.clips.walk.frames.length,2);assert.ok(read?.clips.walk.frames.every(url=>url.startsWith("blob:")));
+  read?.release();
+});
+
+test("incomplete or invalid stored response never replaces runtime", async () => {
+  await assert.rejects(readNativePackage((async () => ({version:"p-2026-package-000",restoredPrevious:false,actions:{idle:[pixel]}})) as NativeInvoke), /校验失败/);
+  const none = await readNativePackage((async () => null) as NativeInvoke);
+  assert.equal(none,undefined);
 });

@@ -47,6 +47,8 @@ export interface WizardBridge {
   createAction(request: ActionRequest): Promise<ActionCandidate>;
   confirmMaster?(candidate: MasterCandidate): Promise<void>;
   discardMaster?(candidate: MasterCandidate): Promise<void>;
+  confirmAction?(candidate: ActionCandidate): Promise<void>;
+  publish?(master: MasterCandidate, clips: Readonly<Record<ActionId, ActionCandidate>>): Promise<string>;
   prune?(retain: ReadonlySet<string>): void;
 }
 
@@ -67,7 +69,7 @@ export class Wizard {
   private master: Job<MasterCandidate> = { status: "empty" };
   private actions = this.emptyActions();
   private identityVersion = 0;
-  private current?: { key: "master" | ActionId; controller: AbortController; cancellable: boolean };
+  private current?: { key: "master" | "publish" | ActionId; controller: AbortController; cancellable: boolean };
   private listener: ChangeHandler = () => {};
 
   constructor(bridge: WizardBridge) { this.bridge = bridge; }
@@ -161,13 +163,22 @@ export class Wizard {
     } finally { this.end(job); }
   }
 
-  acceptAction(id: ActionId) {
+  async acceptAction(id: ActionId) {
     const row = this.actions[id];
-    if (this.current || this.master.candidate || row.status !== "review" || !row.candidate ||
-      row.candidate.identityVersion !== this.identityVersion) return false;
-    this.actions[id] = { status: "accepted", accepted: row.candidate };
+    const candidate = row.candidate;
+    if (this.current || this.master.candidate || row.status !== "review" || !candidate ||
+      candidate.identityVersion !== this.identityVersion) return false;
+    const job = this.start(id, false);
     this.changed();
-    return true;
+    try {
+      await this.bridge.confirmAction?.(candidate);
+      if (this.current?.controller !== job) return false;
+      this.actions[id] = { status: "accepted", accepted: candidate };
+      return true;
+    } catch (error) {
+      if (this.current?.controller === job) this.actions[id] = { ...row, error: safeMessage(error) };
+      return false;
+    } finally { this.end(job); }
   }
 
   async discardMasterPreview() {
@@ -186,7 +197,7 @@ export class Wizard {
 
   cancel() {
     const key = this.current?.key;
-    if (!key || !this.current?.cancellable) return;
+    if (!key || key === "publish" || !this.current?.cancellable) return;
     this.stop();
     if (key === "master") this.master = { status: "cancelled", accepted: this.master.accepted };
     else this.actions[key] = { status: "cancelled", accepted: this.actions[key].accepted };
@@ -198,10 +209,25 @@ export class Wizard {
     return Object.fromEntries(requiredActions.map(id => [id, this.actions[id].accepted!.clip])) as Pick<ActionAssets, ActionId>;
   }
 
+  async publishCurrent() {
+    const accepted = this.acceptedClips();
+    const master = this.master.accepted;
+    if (!accepted || !master || this.current) return undefined;
+    if (!this.bridge.publish) return { clips: accepted, kind: this.bridge.kind, version: undefined };
+    const clips = Object.fromEntries(requiredActions.map(id => [id, this.actions[id].accepted!])) as Record<ActionId, ActionCandidate>;
+    const job = this.start("publish", false);
+    this.changed();
+    try {
+      const version = await this.bridge.publish(master, clips);
+      if (this.current?.controller !== job) return undefined;
+      return { clips: accepted, kind: this.bridge.kind, version };
+    } finally { this.end(job); }
+  }
+
   private emptyActions(): Record<ActionId, Job<ActionCandidate>> {
     return { idle: { status: "empty" }, walk: { status: "empty" }, petted: { status: "empty" }, lifted: { status: "empty" } };
   }
-  private start(key: "master" | ActionId, cancellable = true): AbortController {
+  private start(key: "master" | "publish" | ActionId, cancellable = true): AbortController {
     const controller = new AbortController();
     this.current = { key, controller, cancellable };
     return controller;

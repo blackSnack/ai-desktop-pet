@@ -1,5 +1,7 @@
 import { WizardFailure } from "./wizard.ts";
-import type { ReferenceImage, WizardBridge } from "./wizard.ts";
+import { requiredActions } from "./wizard.ts";
+import type { ActionAssets } from "./runtime.ts";
+import type { ActionId, ReferenceImage, WizardBridge } from "./wizard.ts";
 
 export interface SessionProfile {
   protocol: "magpie" | "openai" | "gemini";
@@ -30,7 +32,10 @@ const codes: Record<string, string> = {
   "subject-empty": "图片没有可用主体；未替换已有素材",
   "master-pending": "请先确认或丢弃母版候选",
   "master-not-confirmed": "本次会话没有这张已确认的母版",
-  "candidate-stale": "这个母版候选已失效",
+  "candidate-stale": "候选已经失效，旧素材未更改",
+  "storage-unavailable": "本地存储不可用，保留上次有效素材",
+  "invalid-package": "素材包校验失败，保留上次有效素材",
+  "no-valid-package": "未找到完整可用的历史素材包",
   "busy": "上次请求仍在结束；请先核对网关状态",
   "session-limit": "本次应用会话的请求次数达到上限",
   "redirect-refused": "拒绝转发到未指定的目的地"
@@ -55,18 +60,55 @@ export async function clearNativeProfile(invoke: NativeInvoke) {
   try { await invoke("clear_image_profile", {}); } catch (error) { fail(error); }
 }
 
+function urls(contents: string[], own: Set<string>) {
+  return contents.map(value => {
+    const binary = atob(value);
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+    own.add(url);
+    return url;
+  });
+}
+function clip(id: ActionId, frames: string[]) {
+  return { frames, fps: id === "walk" ? 8 : id === "petted" ? 2 : 1, loop: id !== "petted" };
+}
+function isVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 16 && value.length <= 64 && /^[a-zA-Z0-9-]+$/.test(value);
+}
+function images(value: unknown, count: number): value is string[] {
+  return Array.isArray(value) && value.length === count
+    && value.every(x => typeof x === "string" && x.length > 0 && x.length <= 2_800_000);
+}
+export async function readNativePackage(invoke: NativeInvoke) {
+  interface Stored {version: string; restoredPrevious: boolean; actions: Record<ActionId, unknown>}
+  let result: Stored | null;
+  try { result = await invoke<Stored | null>("load_native_package", {}); }
+  catch (error) { fail(error); }
+  if (result === null) return undefined;
+  if (!isVersion(result?.version) || typeof result.restoredPrevious !== "boolean" || !result.actions) fail("invalid-package");
+  const own = new Set<string>();
+  const entries = {} as Pick<ActionAssets, ActionId>;
+  const release = () => { for (const url of own) URL.revokeObjectURL(url); own.clear(); };
+  try {
+    for (const id of requiredActions) {
+      const encoded = result.actions[id];
+      if (!images(encoded, id === "walk" ? 2 : 1)) fail("invalid-package");
+      entries[id] = clip(id, urls(encoded, own));
+    }
+  } catch { release(); fail("invalid-package"); }
+  return { clips: entries, version: result.version, restoredPrevious: result.restoredPrevious, release };
+}
+
 export function nativeImageBridge(invoke: NativeInvoke): WizardBridge {
   const assets = new Set<string>();
   function parsed(candidate: Candidate, ticket: string, count: number) {
-    if (candidate?.id !== ticket || !Array.isArray(candidate.frames) || candidate.frames.length !== count ||
-      candidate.frames.some(x => typeof x !== "string" || x.length === 0 || x.length > 2_500_000)) fail("");
-    return candidate.frames.map(contents => {
-      const binary = atob(contents);
-      const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
-      assets.add(url);
-      return url;
-    });
+    if (candidate?.id !== ticket || !images(candidate.frames, count)) fail("");
+    const own = new Set<string>();
+    try {
+      const decoded = urls(candidate.frames, own);
+      for (const url of own) assets.add(url);
+      return decoded;
+    } catch { for (const url of own) URL.revokeObjectURL(url); fail("invalid-output"); }
   }
   async function job(command: string, request: Record<string, unknown>, signal: AbortSignal, count: number) {
     if (signal.aborted) throw new WizardFailure("已取消");
@@ -99,11 +141,23 @@ export function nativeImageBridge(invoke: NativeInvoke): WizardBridge {
       try { await invoke("discard_native_master", { candidateId: candidate.candidateId }); }
       catch (error) { fail(error); }
     },
+    async confirmAction(candidate) {
+      try { await invoke("confirm_native_action", { candidateId: candidate.candidateId, action: candidate.actionId }); }
+      catch (error) { fail(error); }
+    },
+    async publish(master, candidates) {
+      const clipIds = Object.fromEntries(requiredActions.map(id => [id, candidates[id].candidateId]));
+      let version: string;
+      try { version = await invoke<string>("publish_native_package", { masterId: master.candidateId, clipIds }); }
+      catch (error) { fail(error); }
+      if (!isVersion(version)) fail("invalid-package");
+      return version;
+    },
     async createAction({ master, identityVersion, actionId, signal }) {
       const walk = actionId === "walk";
       const result = await job("request_native_action", { masterId: master.candidateId, action: actionId }, signal, walk ? 2 : 1);
       return { candidateId: result.id, actionId, identityVersion, qualityIssue: result.qualityIssue, provenance: "gateway",
-        clip: { frames: result.frames, fps: walk ? 7 : actionId === "petted" ? 2 : 1, loop: walk || actionId === "idle" || actionId === "lifted" } };
+        clip: clip(actionId, result.frames) };
     },
     prune(retain) {
       for (const url of assets) if (!retain.has(url)) { URL.revokeObjectURL(url); assets.delete(url); }

@@ -30,7 +30,7 @@ function imageState(img: HTMLImageElement, src?: string) {
   } else img.removeAttribute("src");
 }
 
-export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAssets, ActionId>, kind: WizardBridge["kind"]) => void) {
+export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAssets, ActionId>, kind: WizardBridge["kind"], version?: string) => void) {
   const dialog = byId<HTMLDialogElement>("wizard");
   const wizard = new Wizard(bridge);
   const disposers = new Set<WizardBridge>([bridge]);
@@ -42,6 +42,7 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
   const masterPreview = byId<HTMLImageElement>("master-preview");
   const actionList = byId("action-list");
   const publish = byId<HTMLButtonElement>("wizard-publish");
+  const saveStatus = byId("wizard-save-status");
   const cancel = byId<HTMLButtonElement>("wizard-cancel-job");
   const refs = {
     threeView: {
@@ -134,13 +135,19 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
   accept.addEventListener("click", () => wizard.acceptMaster());
   discard.addEventListener("click", () => wizard.discardMasterPreview());
   cancel.addEventListener("click", () => wizard.cancel());
-  publish.addEventListener("click", () => {
-    const clips = wizard.acceptedClips();
-    if (!clips) return;
-    trialUrls = new Set(Object.values(clips).flatMap(clip => [...clip.frames]));
-    apply(clips, wizard.snapshot().kind);
-    update();
-    dialog.close();
+  publish.addEventListener("click", async () => {
+    if (!wizard.snapshot().canPublish) return;
+    saveStatus.textContent = "";
+    try {
+      const result = await wizard.publishCurrent();
+      if (!result) return;
+      trialUrls = new Set(Object.values(result.clips).flatMap(clip => [...clip.frames]));
+      apply(result.clips, result.kind, result.version);
+      update();
+      dialog.close();
+    } catch (error) {
+      saveStatus.textContent = error instanceof Error ? error.message : "未保存，保留原素材";
+    }
   });
   byId("open-wizard").addEventListener("click", () => dialog.showModal());
   byId("wizard-close").addEventListener("click", () => dialog.close());
@@ -151,12 +158,13 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
       refs[slot].status.textContent = "未选择";
       refs[slot].input.value = "";
     }
+    saveStatus.textContent = "";
     if (next) { disposers.add(next); wizard.use(next); }
     else wizard.clear();
     for (const url of revoke.values()) URL.revokeObjectURL(url);
     revoke = new Map();
   }
-  byId("wizard-reset").addEventListener("click", () => reset());
+  byId("wizard-reset").addEventListener("click", () => { if (!wizard.snapshot().busy) reset(); });
   dialog.addEventListener("close", stopPlayback);
   wizard.onChange(() => { stopPlayback(); update(); });
   function update() {
@@ -175,6 +183,9 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
     const allowed = !!master.accepted && !master.candidate && !picking;
     cancel.hidden = !canCancel;
     publish.disabled = !canPublish || !allowed;
+    publish.textContent = busy === "publish" ? "正在保存" : demo ? "装到窗口试播" : "保存并装载";
+    byId<HTMLButtonElement>("wizard-reset").disabled = !!busy;
+    for (const slot of referenceSlots) refs[slot].input.disabled = busy === "publish";
     for (const id of requiredActions) {
       const row = actions[id], card = cards[id];
       const clip = (row.candidate ?? row.accepted)?.clip;
@@ -195,5 +206,6 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
     for (const adapter of disposers) adapter.prune?.(retain);
   }
   update();
-  return { switchBridge: reset, busy: () => !!wizard.snapshot().busy };
+  return { switchBridge: reset, busy: () => !!wizard.snapshot().busy,
+    releaseTrial: () => { trialUrls.clear(); update(); } };
 }

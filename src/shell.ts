@@ -4,7 +4,8 @@ import { Runtime } from "./runtime.ts";
 import type { ActionAssets, Point, Pose } from "./runtime.ts";
 import { createDemoBridge } from "./wizard-demo.ts";
 import { mountWizard } from "./wizard-ui.ts";
-import { applyNativeProfile, clearNativeProfile, nativeImageBridge } from "./native-bridge.ts";
+import { applyNativeProfile, clearNativeProfile, nativeImageBridge, readNativePackage } from "./native-bridge.ts";
+import type { ActionId } from "./wizard.ts";
 import type { SessionProfile } from "./native-bridge.ts";
 
 const assets = {
@@ -72,7 +73,10 @@ if (inTauri) {
   });
 }
 const demo = createDemoBridge(assets);
-const authoring = mountWizard(demo, (clips, kind) => {
+let sceneRevision = 0;
+let releaseSaved: (() => void) | undefined;
+function activateScene(clips: Pick<ActionAssets, ActionId>, label: string) {
+  sceneRevision += 1;
   const snapshot = runtime.snapshot();
   const next = { ...clips, landed: { frames: [clips.idle.frames[0]!], fps: 4, loop: false } };
   const retain = new Set(Object.values(next).flatMap(clip => [...clip.frames]));
@@ -85,8 +89,14 @@ const authoring = mountWizard(demo, (clips, kind) => {
   runtime = new Runtime(next, bounds(), snapshot);
   runtime.setFollowing(follow.getAttribute("aria-pressed") === "true");
   const sceneLabel = document.getElementById("scene-label");
-  if (sceneLabel) sceneLabel.textContent = kind === "gateway" ? "AI 桌宠 · 网关素材试播" : "AI 桌宠 · 合成演示素材";
+  if (sceneLabel) sceneLabel.textContent = label;
   lastDraw = "";
+}
+const authoring = mountWizard(demo, (clips, kind, version) => {
+  const old = releaseSaved;
+  releaseSaved = undefined;
+  activateScene(clips, kind === "gateway" && version ? "AI 桌宠 · 已保存宠物" : "AI 桌宠 · 合成演示素材");
+  old?.();
 });
 function profileField<T extends HTMLElement>(id: string) { return document.getElementById(id) as T; }
 const mode = profileField("wizard-mode");
@@ -95,6 +105,34 @@ const setProfile = profileField<HTMLButtonElement>("profile-apply");
 const enableDemo = profileField<HTMLButtonElement>("profile-demo");
 const profileStatus = profileField("profile-status");
 const credential = profileField<HTMLInputElement>("profile-key");
+const loadButton = profileField<HTMLButtonElement>("wizard-load-package");
+const saveStatus = profileField("wizard-save-status");
+let loadingPackage = false;
+if (!inTauri) loadButton.disabled = true;
+async function loadPackage(explicit: boolean) {
+  if (!inTauri || loadingPackage || authoring.busy()) return;
+  loadingPackage = true;
+  loadButton.disabled = true;
+  const scene = sceneRevision;
+  try {
+    const saved = await readNativePackage(invoke);
+    if (scene !== sceneRevision) { saved?.release(); return; }
+    if (!saved) {
+      if (explicit) saveStatus.textContent = "还没有本地保存的宠物";
+      return;
+    }
+    const previous = releaseSaved;
+    activateScene(saved.clips, saved.restoredPrevious ? "AI 桌宠 · 已恢复上一版" : "AI 桌宠 · 已保存宠物");
+    releaseSaved = saved.release;
+    previous?.();
+    authoring.releaseTrial();
+    saveStatus.textContent = saved.restoredPrevious ? "最新包未通过校验，已装载上一版" : "已从本地装载";
+  } catch (error) {
+    saveStatus.textContent = error instanceof Error ? error.message : "读取失败，未替换当前宠物";
+  } finally { loadingPackage = false; loadButton.disabled = false; }
+}
+loadButton.addEventListener("click", () => void loadPackage(true));
+if (inTauri) void loadPackage(false);
 let changingProfile = false;
 if (!inTauri) {
   setProfile.disabled = true;
@@ -120,7 +158,7 @@ form.addEventListener("submit", async event => {
     await applyNativeProfile(invoke, profile);
     authoring.switchBridge(nativeImageBridge(invoke));
     profileStatus.textContent = "已应用；还没测试连接或生成";
-    mode.textContent = "网关模式：点生成时才发送所选图片或已确认母版。取消只停止采用结果，上游仍可能执行或扣费。试播仅保留在本次会话。";
+    mode.textContent = "网关模式：点生成时才发送所选图片或已确认母版。取消只停止采用结果，上游仍可能执行或扣费。确认全部动作后，可保存到本机并在离线时重开。";
   } catch (error) {
     profileStatus.textContent = error instanceof Error ? error.message : "无法应用设置";
   } finally { profile.credential = null; changingProfile = false; }
@@ -147,7 +185,9 @@ function draw(now: number) {
   if (drawKey !== lastDraw && image?.complete && image.naturalWidth) {
     ctx.clearRect(0, 0, stage.width / dpr, stage.height / dpr);
     ctx.save(); ctx.translate(s.x, s.y); ctx.scale(-s.facing, 1);
-    ctx.drawImage(image, -halfWidth, -halfHeight, halfWidth * 2, halfHeight * 2);
+    const scale = Math.min(halfWidth * 2 / image.naturalWidth, halfHeight * 2 / image.naturalHeight);
+    const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
+    ctx.drawImage(image, -w / 2, halfHeight - h, w, h);
     ctx.restore();
     lastDraw = drawKey;
   }
