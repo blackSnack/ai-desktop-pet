@@ -44,7 +44,7 @@ function Get-UiNamed([string[]]$Names,[int[]]$Pids) {
   }
 }
 function Click-Control($Element,[bool]$Right=$false) {
-  $point=[Windows.Point]::new()
+  $point=[Windows.Point]::new(0.0,0.0)
   if(!$Element.TryGetClickablePoint([ref]$point)){throw "No click point for $($Element.Current.Name)"}
   $hit=[Windows.Automation.AutomationElement]::FromPoint($point)
   $same=$false
@@ -124,4 +124,7 @@ try{
   Open-TrayMenu; Click-Menu '退出'
   if(!$App.WaitForExit(10000) -or $App.ExitCode -ne 0){throw 'Tray Exit did not stop the installed app'}
   'Installed preview: right-clicked the Explorer icon and verified native Open panel, Show pet toggle and Exit.' >> $env:GITHUB_STEP_SUMMARY
+}catch{
+  Write-Host ('Installed tray test failed at: ' + $_.ScriptStackTrace)
+  throw
 }finally{[void][PetTrayProof]::SetCursorPos($cursor.X,$cursor.Y)}
