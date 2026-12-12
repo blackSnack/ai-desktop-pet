@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import { promisify } from "node:util";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync } from "node:zlib";
@@ -91,7 +93,7 @@ const fixture=createServer(async (req,res)=>{
 async function until(fn, timeout=25000) {
   const end=Date.now()+timeout;
   do { const result=await fn(); if(result) return result; await sleep(200); } while(Date.now()<end);
-  throw Error("Timed out waiting for isolated app target");
+  throw Error("Timed out waiting for the requested native-smoke condition");
 }
 async function stop(owned, page) {
   if(!owned||owned.exitCode!==null) return;
@@ -102,30 +104,106 @@ async function stop(owned, page) {
     });
   }
 }
+const runPowerShell = promisify(execFile);
+
+// Use Microsoft's documented explicit WebView2 debug port. Chromium's
+// DevToolsActivePort file layout is not a supported WebView2 contract.
+async function reserveLoopbackPort() {
+  const reservation = createTcpServer();
+  await new Promise((ok, fail) => {
+    reservation.once("error", fail);
+    reservation.listen(0, "127.0.0.1", ok);
+  });
+  const port = reservation.address().port;
+  await new Promise((ok, fail) => reservation.close(error => error ? fail(error) : ok()));
+  return port;
+}
+
+async function probeOwnedDebugger(port, pid) {
+  assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  // Restrict inspection to this one locally reserved listener. Reject wildcard
+  // binding and processes outside the installed app's child process tree.
+  const source = [
+    "$ErrorActionPreference='Stop'",
+    "$owners=@(Get-NetTCPConnection -State Listen -LocalPort " + port + " -ErrorAction SilentlyContinue)",
+    "$app=Get-Process -Id " + pid + " -ErrorAction SilentlyContinue",
+    "$window=if ($app -and $app.MainWindowHandle -ne 0) { 'window' } else { 'no-window' }",
+    "if (!$owners.Count) {",
+    "  $children=@(Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + " + pid + ") | Where-Object Name -eq 'msedgewebview2.exe')",
+    "  $flagged=@($children | Where-Object { $_.CommandLine -match ('--remote-debugging-port=' + " + port + " + '([^0-9]|$)') }).Count",
+    "  'absent/' + $window + '/webview=' + $children.Count + '/flags=' + $flagged; exit",
+    "}",
+    "if (@($owners | Where-Object { $_.LocalAddress -notin @('127.0.0.1','::1') }).Count) { 'wildcard'; exit }",
+    "$owner=@($owners | Where-Object LocalAddress -eq '127.0.0.1' | Select-Object -ExpandProperty OwningProcess -Unique)",
+    "if ($owner.Count -ne 1) { 'not-loopback-v4'; exit }",
+    "$hint=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $owner[0])",
+    "if ($hint.Name -ine 'msedgewebview2.exe') { 'unexpected-process'; exit }",
+    "$parentId=[int]$hint.ParentProcessId",
+    "for($d=0;$d -lt 12 -and $parentId -gt 0;$d++) {",
+    "  if ($parentId -eq " + pid + ") { 'owned'; exit }",
+    "  $entry=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $parentId)",
+    "  if (!$entry -or $entry.ParentProcessId -eq $parentId) { break }",
+    "  $parentId=[int]$entry.ParentProcessId",
+    "}",
+    "'unowned'"
+  ].join("\n");
+  try {
+    const { stdout } = await runPowerShell("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", source],
+      { timeout: 5000, windowsHide: true });
+    const kind = stdout.trim();
+    return ["wildcard","not-loopback-v4","unexpected-process","owned","unowned"].includes(kind) ||
+      /^absent\/(?:window|no-window)\/webview=\d+\/flags=\d+$/.test(kind) ? kind : "ownership-probe-error";
+  } catch { return "ownership-probe-error"; }
+}
+
+function expectedAppPage(page) {
+  try {
+    const url = new URL(page.url());
+    return !url.username && !url.password && !url.port &&
+      ((url.protocol === "tauri:" && url.hostname === "localhost") ||
+       (["http:", "https:"].includes(url.protocol) && url.hostname === "tauri.localhost"));
+  } catch { return false; }
+}
+
 async function start(binary,profile) {
-  const proc=spawn(binary,[],{cwd:dirname(binary),stdio:"ignore", windowsHide:false, env:{
+  const port = await reserveLoopbackPort();
+  const origin="http://127.0.0.1:"+port;
+  const env = {
     ...process.env, WEBVIEW2_USER_DATA_FOLDER:profile,
-    WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER:"",
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --disable-background-networking --disable-component-update"
-  }});
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:"--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port+
+      " --disable-background-networking --disable-component-update"
+  };
+  delete env.WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER;
+  const proc=spawn(binary,[],{cwd:dirname(binary),stdio:"ignore", windowsHide:false, env});
   let error;
   proc.on("error", err=>{error=err;});
+  let stage="owned WebView2 loopback listener", lastProbe="not-checked";
   try {
-    const port=await until(async()=>{
+    await until(async()=>{
       if(error||proc.exitCode!==null) throw Error("Installed app did not remain open");
-      const lines=(await readFile(join(profile,"EBWebView","DevToolsActivePort"),"utf8").catch(()=>readFile(join(profile,"DevToolsActivePort"),"utf8").catch(()=>""))).split(/\r?\n/);
-      const port=Number(lines[0]);
-      return port>=1024 && port<=65535 && lines[1]?.startsWith("/devtools/browser/") ? port : undefined;
-    });
-    const origin="http://127.0.0.1:"+port;
+      if(!proc.pid) return false;
+      lastProbe=await probeOwnedDebugger(port,proc.pid);
+      if(["wildcard","unexpected-process","unowned","not-loopback-v4"].includes(lastProbe)) {
+        throw Error("Rejected unexpected or non-local debugger listener");
+      }
+      return lastProbe==="owned";
+    },35000);
+    stage="CDP connection";
     const browser=await chromium.connectOverCDP(origin,{timeout:10000});
     try{
+      stage="Tauri page target";
       const ctx=await until(()=>browser.contexts()[0]);
-      const page=await until(()=>ctx.pages().find(p=>/^(https?:\/\/tauri\.localhost|tauri:\/\/localhost)/.test(p.url())));
+      const page=await until(()=>ctx.pages().find(expectedAppPage));
       page.setDefaultTimeout(15000);
       return {proc,browser,page,ctx};
     }catch(error){await browser.close().catch(()=>{});throw error;}
-  }catch(error){ await stop(proc);throw error; }
+  }catch(error){
+    const alive=!!proc.pid && !proc.killed && proc.exitCode===null && proc.signalCode===null;
+    console.error("Native target discovery: stage="+stage+"; listener="+lastProbe+"; appAlive="+alive);
+    await stop(proc);
+    throw error;
+  }
 }
 
 function status(page,id,value) {
