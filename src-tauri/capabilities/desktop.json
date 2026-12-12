@@ -1,0 +1,11 @@
+{
+  "identifier": "desktop",
+  "description": "Close and move the single native demo window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
+}
