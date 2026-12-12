@@ -68,6 +68,25 @@ function Pick-Reference([string]$Label,[string]$Id,[string]$File){
   Click-Control $confirm
   [void](Await {[PetTrayProof]::GetForegroundWindow() -eq $main} 'selected fixture closes Windows Open dialog')
 }
+# Chromium may expose a web component's shadow input separately from the
+# host label/ID. The active profile step has exactly one visible URL Edit
+# and one visible password Edit before advanced options are opened.
+function Wait-ProfileEdit([bool]$Password){
+  $editType=[Windows.Automation.PropertyCondition]::new(
+    [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+  return Await {
+    $panel=[Windows.Automation.AutomationElement]::FromHandle($main)
+    $found=@(foreach($inputBox in $panel.FindAll([Windows.Automation.TreeScope]::Descendants,$editType)){
+      try {
+        $p=$inputBox.Current
+        if($p.IsEnabled -and !$p.IsOffscreen -and !$p.BoundingRectangle.IsEmpty -and $p.IsPassword -eq $Password){
+          $inputBox
+        }
+      } catch [Windows.Automation.ElementNotAvailableException] {}
+    })
+    if($found.Count -eq 1){return $found[0]}
+  } "unique visible installed gateway edit (password=$Password)"
+}
 function Run-InstalledWizard {
   $cfg = Get-Content -Raw -LiteralPath (Join-Path $FixtureDirectory 'fixture-port.txt')
   [int]$port=0
@@ -79,9 +98,9 @@ function Run-InstalledWizard {
   $gateway="http://127.0.0.1:$port"
   Click-App @('创建主宠') 'open-wizard'
   Click-App @('01 配置网关')
-  Set-ControlValue (Wait-AppControl @('网关 API 基址')) "$gateway/v1"
-  Set-ControlValue (Wait-AppControl @('临时凭据（如网关需要）')) 'CiOnlySyntheticValue'
-  Click-App @('获取模型')
+  Set-ControlValue (Wait-ProfileEdit $false) "$gateway/v1"
+  Set-ControlValue (Wait-ProfileEdit $true) 'CiOnlySyntheticValue'
+  Click-App @('获取模型') 'profile-model-refresh'
   $combo = Wait-AppControl @('图像编辑模型') 'profile-model-choice'
   Click-Control $combo
   Click-App @('Nano Banana 3')
