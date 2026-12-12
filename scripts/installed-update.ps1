@@ -21,7 +21,10 @@ $cli = (Resolve-Path './node_modules/.bin/tauri.cmd').Path
 $source = (Resolve-Path 'src-tauri/src/updater.rs').Path
 $original = [IO.File]::ReadAllText($source)
 $feed = 'https://127.0.0.1:38443/latest.json'
-$trusted = $null
+$manifest = (Resolve-Path 'src-tauri/Cargo.toml').Path
+$lock = (Resolve-Path 'src-tauri/Cargo.lock').Path
+$manifestText = [IO.File]::ReadAllText($manifest)
+$lockText = [IO.File]::ReadAllText($lock)
 function Signer([string[]]$Arguments) {
     & $cli @Arguments *> $null
     if ($LASTEXITCODE -ne 0) { throw 'Disposable signer failed' }
@@ -48,13 +51,27 @@ function Build-Package([string]$Version, [string]$Name) {
 if ($Phase -eq 'Build') {
     New-Item -ItemType Directory $root | Out-Null
     try {
-        # Change only the origin in this throwaway checkout. Keep the production
+        # Trust a temporary CA only inside the test updater. No OS trust changes.
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Pet CI' -addext 'basicConstraints=critical,CA:TRUE' -keyout "$root/ca.key" -out "$root/ca.pem"
+        openssl req -new -newkey rsa:2048 -nodes -subj '/CN=127.0.0.1' -keyout "$root/server.pem" -out "$root/request.csr"
+        @('subjectAltName=IP:127.0.0.1','extendedKeyUsage=serverAuth','basicConstraints=CA:FALSE') | Set-Content "$root/extensions" -Encoding ascii
+        openssl x509 -req -days 1 -in "$root/request.csr" -CA "$root/ca.pem" -CAkey "$root/ca.key" -CAcreateserial -extfile "$root/extensions" -out "$root/tls.pem"
+        Remove-Item "$root/ca.key"
+        $env:PET_CI_CA = "$root/ca.pem"
+        # Expose the updater's already locked reqwest version only in this checkout.
+        [IO.File]::WriteAllText($manifest, $manifestText + [Environment]::NewLine + 'reqwest = { version = "=0.13.5", default-features = false }' + [Environment]::NewLine)
+        $locked = $lockText.Replace(' "pet-gateway",', (' "pet-gateway",' + [Environment]::NewLine + ' "reqwest 0.13.5",'))
+        [IO.File]::WriteAllText($lock, $locked)
+        # Change the pinned origin in the throwaway checkout. Keep production
         # validators, commands, UI, plugin, version binding and installer intact.
         $test = $original.Replace('https://github.com/blackSnack/ai-desktop-pet/releases/latest/download/latest.json', $feed).
             Replace('Some("github.com")', 'Some("127.0.0.1")').Replace('Some(443)', 'Some(38443)')
         if (!$test.Contains($feed) -or !$test.Contains('Some("127.0.0.1")') -or !$test.Contains('Some(38443)')) {
             throw 'Unexpected updater source'
         }
+        $client = 'app.updater_builder().configure_client(|client| client.tls_certs_only([reqwest::Certificate::from_pem(include_bytes!(env!("PET_CI_CA"))).unwrap()]))'
+        $test = $test.Replace('app.updater_builder()', $client)
+        if (!$test.Contains($client)) { throw 'Missing test TLS pin' }
         [IO.File]::WriteAllText($source, $test)
         Signer @('signer','generate','--ci','--write-keys',"$root/test.key")
         Build-Package '0.1.1' 'old'
@@ -70,15 +87,15 @@ if ($Phase -eq 'Build') {
         node ./scripts/assert-rehearsal-signature.mjs "$root/next.exe" "$root/next.exe.sig" "$root/wrong.key.pub" 0.1.2 wrong-key
     } finally {
         [IO.File]::WriteAllText($source, $original)
+        [IO.File]::WriteAllText($manifest, $manifestText)
+        [IO.File]::WriteAllText($lock, $lockText)
         Remove-Item "$root/*.key" -Force -ErrorAction SilentlyContinue
     }
     return
 }
 
 try {
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' -keyout "$root/tls.key" -out "$root/tls.pem"
-    openssl x509 -in "$root/tls.pem" -outform DER -out "$root/tls.cer"
-    $trusted = Import-Certificate -FilePath "$root/tls.cer" -CertStoreLocation Cert:\CurrentUser\Root
+    Move-Item "$root/server.pem" "$root/tls.key"
     python scripts/seed-update-profile.py
     $setup = Start-Process "$root/old.exe" -ArgumentList "/S /D=$install" -PassThru
     if (!$setup.WaitForExit(90000) -or $setup.ExitCode -ne 0) { throw 'Base install failed' }
@@ -90,7 +107,6 @@ try {
     if ($driver.ExitCode -ne 0) { throw "Update UI driver exited with $($driver.ExitCode)" }
     if ((Get-Item $binary).VersionInfo.ProductVersion -notin @('0.1.2','0.1.2.0')) { throw 'Wrong installed binary' }
 } finally {
-    if ($trusted) { Remove-Item "Cert:\CurrentUser\Root\$($trusted.Thumbprint)" }
     Get-Process ai-desktop-pet -ErrorAction SilentlyContinue | Where-Object Path -eq $binary | Stop-Process -Force
     Remove-Item "$root/*.key" -Force -ErrorAction SilentlyContinue
 }
