@@ -1,11 +1,13 @@
 {
   "identifier": "desktop",
-  "description": "Close and move the single native demo window.",
+  "description": "Close and move the native management window and receive local follow state.",
   "windows": [
     "main"
   ],
   "permissions": [
     "core:window:allow-close",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }
