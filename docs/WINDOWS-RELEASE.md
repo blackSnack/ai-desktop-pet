@@ -4,15 +4,15 @@
 
 | 事件 | 产物 |
 | --- | --- |
-| 指向 main 的 PR、main 的每次 push | Windows x64 NSIS **未签名预览包**，以及 Rust/frontend/协议和发布脚本测试。能从 Actions 对应提交下载，不进入自动更新。 |
+| 指向 main 的 PR、未启用签名发布时的 main push | Windows x64 NSIS **未签名预览包**，以及 Rust/frontend/协议和发布脚本测试。能从 Actions 对应提交下载，不进入自动更新。 |
 | 独立的 `ci/installed-update` 演练 | 一次性签名与只信任临时 CA 的本机 HTTPS，验证已安装桌宠的更新界面。无正式密钥、无 Release，也无可下载的试验安装包。 |
-| 公开仓库上启用签名后的 main push | 同样的预览包，另产生版本绑定签名的 NSIS 安装包；最新录入更新源。 |
+| 公开仓库上启用签名后的 main push | 单次构建嵌入校验公钥的未签名 NSIS，使用同一份安装包完成安装、启动和离线声明检查，验过后交隔离签名作业。不另构建预览包。 |
 | 过时的 main 构建 | 保留该提交的 Actions 产物；不把旧版本推广为最新。 |
 
 ## 版本与发布说明
 
 - 当前单一 Windows x64 渠道用 `0.1.<Actions run number>`。预览包的名字明确带 unsigned/preview，不能用它验收升级。重跑同一运行号／提交号不产生新版本。补发旧提交不会覆盖现有 release 或最新版本。若将来要改大版或运行号达到 65535，先更新流程中的版本规则与检查。
-- 每个发布使用明确的提交 SHA、NSIS 文件、独立版本绑定签名、SHA-256、构建来源清单和 `latest.json`。发布先建草稿并核对主要文件，最后切到最新。无锁、无签名客户端、无 key 时仅保留预览。
+- 每个发布使用明确的提交 SHA、NSIS 文件、独立版本绑定签名、SHA-256、构建来源清单和 `latest.json`。发布先建草稿并核对主要文件，最后切到最新。启用签名后若缺锁文件、签名客户端或公钥，该次发布失败，不退回重复构建预览。关闭开关后下一次 main push 可以再次出预览。
 - Release 说明从上次标为 latest 的提交起沿 main 第一父提交汇总，版本之间每次 main 合入都保留可追溯的标题与 SHA。合并时请用面向用户的题目说明修复或新功能，不写成“修改文件”。
 - 并发时每个提交仍独立出包；仅最终推广步骤串行。GitHub 可替换旧的待推广任务，因此只推广仍是 main 分支头的已验证候选，后续说明补齐此前未推广的变更。若最新候选失败，已有签名版本保持不变。
 - 下载第一次需从 GitHub Releases 取签名安装包。已安装的签名版本读取 `https://github.com/blackSnack/ai-desktop-pet/releases/latest/download/latest.json`。应用必须验证包签名及签名绑定的版本；Tauri 更新签名**并非** Windows Authenticode，不能保证 SmartScreen 不提示。
