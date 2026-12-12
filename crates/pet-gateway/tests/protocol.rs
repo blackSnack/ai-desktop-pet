@@ -83,6 +83,56 @@ async fn openai_edit_follows_multipart_contract_under_custom_base() {
 }
 
 #[tokio::test]
+async fn magpie_edit_uses_outer_json_gateway_with_both_references() {
+    let views = png([220, 100, 140, 255]);
+    let front = png([110, 30, 65, 255]);
+    let output = png([0, 0, 0, 0]);
+    let encoded = STANDARD.encode(&output);
+    // Magpie adapters may return a data URL in b64_json. It is decoded
+    // locally rather than treated as a URL to be downloaded.
+    let response_image = format!(" data:image/png;base64,{}\n{} ", &encoded[..20], &encoded[20..]);
+    let (origin, worker) = fixture("200 OK", "", json!({
+        "data": [{"b64_json": response_image}]
+    }).to_string()).await;
+    let gateway = Gateway::new(&format!("{origin}/v1"), Protocol::MagpieImageEditsJson,
+        "gflow/nano3", Some("synthetic-external-key"), POLICY).unwrap();
+    let result = gateway.generate_reference_image(GenerateRequest { prompt: "Synthesize pose",
+        references: &refs(&views, &front) }).await.unwrap();
+    let (headers, body) = worker.await.unwrap();
+    assert!(headers.starts_with("POST /v1/images/edits HTTP/1.1\r\n"));
+    let headers_lower = headers.to_ascii_lowercase();
+    assert!(headers_lower.contains("authorization: bearer synthetic-external-key"));
+    assert!(headers_lower.contains("content-type: application/json"));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, json!({
+        "model": "gflow/nano3",
+        "prompt": "Synthesize pose",
+        "n": 1,
+        "response_format": "b64_json",
+        "image": [
+            format!("data:image/png;base64,{}", STANDARD.encode(&views)),
+            format!("data:image/png;base64,{}", STANDARD.encode(&front))
+        ]
+    }));
+    assert_eq!(result.media, ImageMedia::Png);
+    assert_eq!(result.bytes, output);
+}
+
+#[tokio::test]
+async fn magpie_does_not_fetch_url_only_output() {
+    let front = png([240, 240, 100, 255]);
+    let (origin, worker) = fixture("200 OK", "", json!({
+        "data": [{"url":"http://127.0.0.1:1/not-downloaded"}]
+    }).to_string()).await;
+    let gateway = Gateway::new(&format!("{origin}/v1"), Protocol::MagpieImageEditsJson,
+        "gflow/nano3", Some("synthetic"), POLICY).unwrap();
+    let err = gateway.generate_reference_image(GenerateRequest { prompt: "pose",
+        references: &refs(&front, &front) }).await.err().unwrap();
+    assert_eq!(err, GatewayError::MissingInlineImage);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn gemini_uses_inline_parts_skips_thought_and_keeps_header_private() {
     let front = png([240, 240, 100, 255]);
     let views = png([25, 50, 80, 255]);
