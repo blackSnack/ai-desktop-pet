@@ -344,6 +344,7 @@ if (guard && process.argv.length===4 && process.argv[2]==="--installed-fixture")
     await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
     await followHitProbe(app,"inactive"); // A saved pet must not re-enable desktop follow on restart.
     await app.page.locator("#desktop-visible").click();
+    await app.page.waitForFunction(()=>document.querySelector("#desktop-visible")?.getAttribute("aria-pressed")==="true" && !document.querySelector("#follow")?.disabled,undefined,{polling:100});
     await toggle.press("Enter");
     await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="true");
     await followHitProbe(app,"active");

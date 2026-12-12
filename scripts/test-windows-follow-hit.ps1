@@ -53,8 +53,23 @@ public static class PetHitTest {
   }
   [StructLayout(LayoutKind.Sequential)] public struct Input { public uint kind; public MouseInput mouse; }
   [DllImport("user32.dll")] public static extern uint SendInput(uint count, Input[] input, int bytes);
-  public static bool Click(Point p) {
-    if (!SetCursorPos(p.x, p.y)) return false;
+  public static bool IsBelow(IntPtr surface, IntPtr target) {
+    // Owned popups (e.g. WebView2) may sit between these top-level windows.
+    // Prove ordering in the actual z-list, not immediate adjacency.
+    var h = GetWindow(surface, 2);
+    for (var traversed = 0; traversed < 128 && h != IntPtr.Zero; ++traversed, h = GetWindow(h, 2)) {
+      if (h == target) return true;
+    }
+    return false;
+  }
+  public static bool Click(Point p, IntPtr surface, IntPtr target) {
+    Point actual; Rect rect;
+    if (!SetCursorPos(p.x, p.y) || !GetCursorPos(out actual) || actual.x != p.x || actual.y != p.y
+      || !IsWindowVisible(surface) || !IsBelow(surface, target) || !GetWindowRect(surface, out rect)
+      || actual.x < rect.left || actual.x >= rect.right || actual.y < rect.top || actual.y >= rect.bottom)
+      return false;
+    var hit = GetAncestor(WindowFromPhysicalPoint(actual), 2);
+    if (hit != surface && hit != target) return false;
     var down = new Input { mouse = new MouseInput { flags = 0x0002 } };
     var up = new Input { mouse = new MouseInput { flags = 0x0004 } };
     var bytes = Marshal.SizeOf(typeof(Input));
@@ -113,6 +128,43 @@ try {
   if (([PetHitTest]::GetWindowLongW($canary.Handle,-20) -band $noActivate) -eq 0) {
     throw 'Cannot prevent the test target from jumping ahead of the pet during clicks'
   }
+  # Negative control: a separate input-capturing overlay really does stop the
+  # canary receiving clicks, with the very same Win32 injection used below.
+  $shield = [Windows.Forms.Form]::new()
+  $blocked = @{down=0;up=0}
+  try {
+    $shield.Text = 'AI Desktop Pet CI capturing control'
+    $shield.TopMost = $true
+    $shield.ShowInTaskbar = $false
+    $shield.FormBorderStyle = 'None'
+    $shield.BackColor = [Drawing.Color]::Blue
+    $shield.add_MouseDown({ param($sender,$event) if ($event.Button -eq 'Left') { $blocked.down++ } })
+    $shield.add_MouseUp({ param($sender,$event) if ($event.Button -eq 'Left') { $blocked.up++ } })
+    $shield.Show()
+    $control = [PetHitTest+Point]::new()
+    $control.x = $originalCursor.x - 280
+    if ($control.x -lt 100) { $control.x = $originalCursor.x + 280 }
+    $control.y = $originalCursor.y
+    if (-not [PetHitTest]::SetWindowPos($shield.Handle,[IntPtr](-1),($control.x-40),($control.y-40),80,80,0x10) -or
+        -not [PetHitTest]::SetWindowPos($canary.Handle,$shield.Handle,($control.x-60),($control.y-60),120,120,0x10) -or
+        [PetHitTest]::GetWindow($shield.Handle,2) -ne $canary.Handle -or
+        [PetHitTest]::GetAncestor([PetHitTest]::WindowFromPhysicalPoint($control),2) -ne $shield.Handle) {
+      throw 'Negative capture-control windows were not positioned as intended'
+    }
+    if (-not [PetHitTest]::Click($control,$shield.Handle,$canary.Handle)) { throw 'Negative capture-control injection failed' }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(1200)
+    do {
+      [Windows.Forms.Application]::DoEvents()
+      if ($blocked.down -eq 1 -and $blocked.up -eq 1) { break }
+      Start-Sleep -Milliseconds 15
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($blocked.down -ne 1 -or $blocked.up -ne 1 -or $received.down -ne 0 -or $received.up -ne 0) {
+      throw 'Negative capture-control did not distinguish the shield from the independent canary'
+    }
+    Write-Output 'Negative capture-control: shield alone received physical down/up; canary received neither.'
+  } finally { $shield.Dispose() }
+  [void][PetHitTest]::SetCursorPos($originalCursor.x,$originalCursor.y)
+  Start-Sleep -Milliseconds 200
   # Place the visible canary immediately below the follow surface in z-order.
   # The HWND check cannot stand in for physical input. The first six valid
   # pairs also drive left down/up through Win32 on this disposable CI desktop.
@@ -132,7 +184,9 @@ try {
     # Verify z-order as well as receiver, so a canary covering the pet cannot
     # yield a false green. A visible magenta synthetic sprite pixel excludes a
     # pass when transparency styling accidentally blanks the whole pet.
-    $passed = [PetHitTest]::GetWindow($overlay, 2) -eq $canary.Handle
+    $below = [PetHitTest]::GetWindow($overlay, 2)
+    $passed = [PetHitTest]::IsBelow($overlay,$canary.Handle)
+    $probes = @()
     # Upper blank corner and center of the sprite's draw box (x=78,y=97
     # at 156x144), across the dedicated top-level pet window.
     $positions = @()
@@ -141,24 +195,28 @@ try {
       $p.x = $rect.left + [int]($width*$sample.x)
       $p.y = $rect.top + [int]($height*$sample.y)
       $hwnd = [PetHitTest]::WindowFromPhysicalPoint($p)
-      if ([PetHitTest]::GetAncestor($hwnd, 2) -ne $canary.Handle) { $passed = $false }
+      $root = [PetHitTest]::GetAncestor($hwnd, 2)
+      if ($root -ne $canary.Handle -and $root -ne $overlay) { $passed = $false }
       $dest = $screen.GetHdc()
       try {
         if (-not [PetHitTest]::CopyComposedPixel($dest,$p)) { throw "Cannot read synthetic desktop test pixel" }
       } finally { $screen.ReleaseHdc($dest) }
       $rgb = $pixel.GetPixel(0,0)
+      $probes += ("({0},{1}) root={2} rgb={3},{4},{5}" -f $p.x,$p.y,$root,$rgb.R,$rgb.G,$rgb.B)
       if ($positions.Count -eq 0) {
         if (!($rgb.G -ge 165 -and $rgb.R -le 70 -and $rgb.B -le 110)) { $passed = $false }
       } else {
-        if (!($rgb.R -ge 175 -and $rgb.G -le 110 -and $rgb.B -ge 130)) { $passed = $false }
+        # The two animation frames use distinct, fully opaque synthetic colors.
+        if (!($rgb.R -in 34,218 -and $rgb.G -eq 71 -and $rgb.B -eq 181)) { $passed = $false }
       }
       $positions += $p
     }
+    Write-Output ("probe: overlay={0} canary={1} next={2} {3}" -f $overlay,$canary.Handle,$below,($probes -join "; "))
     if ($passed) {
       foreach ($p in $positions) {
         $baselineDown=$received.down
         $baselineUp=$received.up
-        if (-not [PetHitTest]::Click($p)) { throw 'Win32 input unavailable on the hosted desktop' }
+        if (-not [PetHitTest]::Click($p,$overlay,$canary.Handle)) { throw 'Win32 input unavailable on the hosted desktop' }
         $limit = [DateTime]::UtcNow.AddMilliseconds(1200)
         do {
           [Windows.Forms.Application]::DoEvents()

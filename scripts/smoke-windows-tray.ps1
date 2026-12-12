@@ -59,10 +59,36 @@ $explorer=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object Sess
 if(!$explorer.Count){throw 'No Explorer shell on the hosted input desktop'}
 $cursor=[PetTrayProof+Point]::new()
 if(![PetTrayProof]::GetCursorPos([ref]$cursor)){throw 'Hosted input desktop unavailable'}
+
+function Get-ExplorerOverflow {
+  $taskbar=[PetTrayProof]::FindWindowW('Shell_TrayWnd',$null)
+  if(!$taskbar){return}
+  [uint32]$owner=0;[void][PetTrayProof]::GetWindowThreadProcessId($taskbar,[ref]$owner)
+  if($owner -notin $explorer){throw 'Taskbar does not belong to Explorer in this runner session'}
+  $root=[Windows.Automation.AutomationElement]::FromHandle($taskbar)
+  $queue=[Collections.Generic.Queue[Windows.Automation.AutomationElement]]::new()
+  $queue.Enqueue($root)
+  $walk=[Windows.Automation.TreeWalker]::RawViewWalker
+  $seen=0
+  while($queue.Count -and $seen++ -lt 900){
+    $item=$queue.Dequeue()
+    try {
+      $property=$item.Current
+      if(!$property.IsOffscreen -and !$property.BoundingRectangle.IsEmpty -and
+          $property.ControlType -in @([Windows.Automation.ControlType]::Button,[Windows.Automation.ControlType]::MenuItem) -and
+          ($property.AutomationId -match '^(NotificationChevron|SystemTrayOverflowButton|NotifyIconOverflowButton)$' -or
+           $property.Name -match '(?i)(hidden icons|notification chevron|system tray overflow|显示隐藏的图标)')){
+        return $item
+      }
+      for($child=$walk.GetFirstChild($item);$child;$child=$walk.GetNextSibling($child)){$queue.Enqueue($child)}
+    }catch [Windows.Automation.ElementNotAvailableException]{}
+  }
+}
+
 function Open-TrayMenu {
   $icon=Get-UiNamed @('AI 桌宠') $explorer
   if(!$icon){
-    $overflow=Await { Get-UiNamed @('Show hidden icons','Notification Chevron','显示隐藏的图标') $explorer } 'Explorer overflow'
+    $overflow=Await { Get-ExplorerOverflow } 'Explorer overflow in the real Explorer taskbar'
     Click-Control $overflow
     $icon=Await { Get-UiNamed @('AI 桌宠') $explorer } 'AI 桌宠 Explorer notification icon'
   }
