@@ -1,0 +1,14 @@
+# This is a notice evidence candidate, not legal clearance or a release job.
+targets = ["x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
+
+# Conservative permissive candidate classes to report. All results, including
+# multi-license/vendor notices, still get a human review before shipping.
+accepted = [
+  "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
+  "Zlib", "BSL-1.0", "Unicode-3.0", "Unicode-DFS-2016", "CC0-1.0", "Unlicense",
+  "BlueOak-1.0.0",
+  # Include MPL texts in evidence only, not a decision to distribute.
+  "MPL-2.0",
+]

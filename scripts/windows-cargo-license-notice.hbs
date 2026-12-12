@@ -1,0 +1,13 @@
+Windows x64 native license candidates
+This report is generated for evidence, not a complete installer notice.
+No build-only/tool component is automatically cleared as shipped or excluded.
+
+{{#each licenses}}
+== {{id}} — {{name}} ==
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

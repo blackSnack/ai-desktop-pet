@@ -58,8 +58,9 @@ jobs:
             cargo test --locked --manifest-path crates/pet-gateway/Cargo.toml
           }
           cargo test --locked --manifest-path src-tauri/Cargo.toml
+          ./scripts/prepare-windows-release-notices.ps1
           $config = Join-Path $env:RUNNER_TEMP 'pet-preview.json'
-          node scripts/windows-release.mjs config preview $config
+          node scripts/windows-release.mjs config preview $config bundled-notices
           npm run tauri -- build --ci --bundles nsis --config $config -- --locked
           $artifact = Join-Path $env:RUNNER_TEMP 'pet-preview'
           node scripts/windows-release.mjs stage preview $artifact
@@ -75,7 +76,7 @@ jobs:
         if: steps.scope.outputs.runnable == 'true'
         shell: pwsh
         timeout-minutes: 8
-        run: ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'pet-preview')
+        run: ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'pet-preview') -VerifyBundledNotices
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.scope.outputs.runnable == 'true'
         with:
@@ -119,10 +120,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 35
     outputs:
-      ready: ${{ steps.gate.outputs.ready }}
+      ready: ${{ steps.smoke.outputs.ready }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-      installer_digest: ${{ steps.stage.outputs.installer_digest }}
+      installer_digest: ${{ steps.smoke.outputs.installer_digest }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -161,18 +162,28 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustup default stable-x86_64-pc-windows-msvc
           npm ci --no-audit --no-fund
-          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
-          $env:CARGO_NET_OFFLINE = 'true'
+          ./scripts/prepare-windows-release-notices.ps1
           $config = Join-Path $env:RUNNER_TEMP 'pet-signed-channel.json'
-          node scripts/windows-release.mjs config signed $config
+          node scripts/windows-release.mjs config signed $config bundled-notices
           npm run tauri -- build --ci --bundles nsis --config $config -- --locked
           $handoff = Join-Path $env:RUNNER_TEMP 'pet-release-unsigned'
           node scripts/windows-release.mjs stage release $handoff
+      - name: Verify the exact unsigned installer before signing handoff
+        id: smoke
+        if: steps.gate.outputs.ready == 'true'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $handoff = Join-Path $env:RUNNER_TEMP 'pet-release-unsigned'
+          ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory $handoff -VerifyBundledNotices -ReleaseCandidate
           $digest = (Get-FileHash (Join-Path $handoff 'ai-desktop-pet-windows-x64-setup.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
           "installer_digest=$digest" >> $env:GITHUB_OUTPUT
+          "ready=true" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload
-        if: steps.gate.outputs.ready == 'true'
+        if: steps.gate.outputs.ready == 'true' && steps.smoke.outcome == 'success'
         with:
           name: windows-x64-release-candidate-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pet-release-unsigned
