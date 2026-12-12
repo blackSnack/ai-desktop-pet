@@ -1,5 +1,5 @@
 import { readFile, readdir, mkdir, writeFile, copyFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 
@@ -41,6 +41,14 @@ for (const key of [...classes, 'node_modules/vite']) {
 }
 await writeFile(join(target, 'frontend.txt'), frontend);
 await copyFile(join(evidence, 'cargo-candidate-notices.txt'), join(target, 'rust.txt'));
+const cargoGraph = await parse(join(process.env.RUNNER_TEMP, 'cargo-windows-resolve.json'));
+const rings = cargoGraph.packages.filter(x => x.name === 'ring' && x.version === '0.17.14' &&
+  x.source === 'registry+https://github.com/rust-lang/crates.io-index');
+assert.equal(rings.length, 1, 'Expected one pinned ring crate');
+const ring = dirname(rings[0].manifest_path);
+for (const name of ['LICENSE','LICENSE-BoringSSL','LICENSE-other-bits']) {
+  await copyFile(join(ring, name), join(target, 'ring-'+name+'.txt'));
+}
 await copyFile(nsisCopying, join(target, 'nsis-copying.txt'));
 const pluginHash = '83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96';
 assert.equal(sha(await readFile(pluginArchive)), pluginHash);
@@ -67,7 +75,7 @@ for (const { name, version } of mpl) {
 }
 await writeFile(join(target, 'mpl-source.txt'), source);
 await writeFile(join(target, 'README.txt'), 'Windows notice preflight; NOT a release clearance or distributable package.\n'
-  +'See frontend.txt, rust.txt, nsis-copying.txt, nsis-plugin.txt and mpl-source.txt in this directory.\n'
+  +'See frontend.txt, rust.txt, ring-LICENSE*.txt, nsis-copying.txt, nsis-plugin.txt and mpl-source.txt in this directory.\n'
   +'NSIS 3.13 uses zlib in this test. Installer plugin nsis_tauri_utils v0.6.1 binary is pinned (ZIP SHA256 '
   +pluginHash+'); exact publisher dependency evidence and primary notices appear in nsis-plugin.txt. Do not distribute this test build.\n'
   +'Windows WebView2 is acquired via Tauri default download bootstrapper, not a local fixed runtime payload.\n');
