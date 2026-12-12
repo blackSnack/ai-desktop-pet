@@ -13,13 +13,8 @@ import { applyNativeProfile, clearNativeProfile, nativeImageBridge, readNativePa
 import type { ActionId } from "./wizard.ts";
 import type { SessionProfile } from "./native-bridge.ts";
 
-const assets = {
-  idle: { frames: ["/demo/idle.svg"], fps: 1, loop: true },
-  walk: { frames: ["/demo/walk-a.svg", "/demo/walk-b.svg"], fps: 8, loop: true },
-  petted: { frames: ["/demo/petted.svg"], fps: 2, loop: false },
-  lifted: { frames: ["/demo/lifted.svg"], fps: 1, loop: true },
-  landed: { frames: ["/demo/landed.svg"], fps: 4, loop: false }
-} satisfies ActionAssets;
+import { demoAssets as assets } from "./demo-assets.ts";
+
 const labels: Record<Pose, string> = { idle: "待机", walk: "跟随", petted: "摸头", lifted: "拎起", landed: "落地" };
 const stage = document.querySelector<HTMLCanvasElement>("#stage")!;
 const ctx = stage.getContext("2d")!;
@@ -63,12 +58,35 @@ stage.addEventListener("pointerleave", () => runtime.setCursor(null));
 stage.addEventListener("pointerup", (e) => runtime.release(e.pointerId, point(e)));
 stage.addEventListener("pointercancel", (e) => runtime.cancel(e.pointerId));
 stage.addEventListener("lostpointercapture", (e) => runtime.cancel(e.pointerId));
-follow.addEventListener("click", () => {
-  const on = follow.getAttribute("aria-pressed") !== "true";
-  follow.setAttribute("aria-pressed", String(on));
-  runtime.setFollowing(on);
-});
 const inTauri = "__TAURI_INTERNALS__" in window;
+const desktopFollow = inTauri && /Windows/i.test(navigator.userAgent);
+const stageHint = document.querySelector<HTMLElement>("#stage-hint")!;
+function showFollow(on: boolean) {
+  follow.setAttribute("aria-pressed", String(on));
+  // Browser/non-Windows path still only follows inside the management canvas.
+  runtime.setFollowing(!desktopFollow && on);
+  if (desktopFollow) stageHint.textContent = on ? "已开启 · 当前屏跟随" : "点击摸头 · 按住拖拽";
+}
+if (desktopFollow) {
+  follow.textContent = "桌面跟随";
+  follow.title = "独立窗口装载已保存角色，无保存时使用演示；点穿尚未验收";
+  window.addEventListener("pagehide", () => {
+    void invoke("set_desktop_follow", {enabled: false}).catch(() => undefined);
+  }, {once: true});
+  void getCurrentWindow().listen("pet-follow-stopped", () => showFollow(false)).then(unlisten => {
+    window.addEventListener("pagehide", unlisten, {once: true});
+  }).catch(() => undefined);
+}
+follow.addEventListener("click", async () => {
+  const on = follow.getAttribute("aria-pressed") !== "true";
+  if (!desktopFollow) { showFollow(on); return; }
+  follow.disabled = true;
+  try { showFollow(await invoke<boolean>("set_desktop_follow", {enabled: on})); }
+  catch {
+    showFollow(false);
+    stageHint.textContent = on ? "桌面跟随未开启" : "已停止跟随，窗口未关闭";
+  } finally { follow.disabled = false; }
+});
 close.disabled = !inTauri;
 if (inTauri) {
   const nativeWindow = getCurrentWindow();
@@ -92,7 +110,7 @@ function activateScene(clips: Pick<ActionAssets, ActionId>, label: string) {
     frames.set(uri, image);
   }
   runtime = new Runtime(next, bounds(), snapshot);
-  runtime.setFollowing(follow.getAttribute("aria-pressed") === "true");
+  runtime.setFollowing(!desktopFollow && follow.getAttribute("aria-pressed") === "true");
   const sceneLabel = document.getElementById("scene-label");
   if (sceneLabel) sceneLabel.textContent = label;
   lastDraw = "";
