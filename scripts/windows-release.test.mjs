@@ -69,10 +69,12 @@ test('publish checks source run, archive, installer and signature identities', (
 });
 
 
-const workflow = readFileSync(new URL('../.github/workflows/windows-release.yml', import.meta.url), 'utf8');
+// GitHub's Windows checkout can materialize CRLF even when Git stores LF.
+const normalizeWorkflow = (source) => source.replace(/\r\n/g, '\n');
+const workflow = normalizeWorkflow(readFileSync(new URL('../.github/workflows/windows-release.yml', import.meta.url), 'utf8'));
 const packageChecks = readFileSync(new URL('./test-windows-package.ps1', import.meta.url), 'utf8');
-function job(name) {
-  const match = workflow.match(new RegExp('^  ' + name + ':\\n([\\s\\S]*?)(?=^  [a-z_]+:\\n|(?![\\s\\S]))', 'm'));
+function job(name, source = workflow) {
+  const match = source.match(new RegExp('^  ' + name + ':\\n([\\s\\S]*?)(?=^  [a-z_]+:\\n|(?![\\s\\S]))', 'm'));
   assert.ok(match, 'missing job ' + name);
   return match[1];
 }
@@ -121,4 +123,12 @@ test('both package paths use the same tests and verify installed notices, only v
   assert.match(packageChecks, /npm run lint[\s\S]+npm test[\s\S]+npm run test:ui[\s\S]+cargo test --locked/);
   assert.match(release, /stage release \$handoff[\s\S]+smoke-windows-preview\.ps1 -ArtifactDirectory \$handoff -VerifyBundledNotices -ReleaseCandidate[\s\S]+Get-FileHash \(Join-Path \$handoff 'ai-desktop-pet-windows-x64-setup\.exe'\)[\s\S]+steps\.smoke\.outcome == 'success'/);
   assert.match(job('sign'), /needs: release_build/);
+});
+
+
+test('checkout line ending conversion does not change Windows job boundaries', () => {
+  const checkout = normalizeWorkflow(workflow.replace(/\n/g, '\r\n'));
+  for (const name of ['preview', 'native_wizard_harness', 'release_build', 'sign', 'publish']) {
+    assert.equal(job(name, checkout), job(name));
+  }
 });
