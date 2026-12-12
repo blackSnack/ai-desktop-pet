@@ -1,6 +1,8 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Runtime } from "./runtime.ts";
 import type { ActionAssets, Point, Pose } from "./runtime.ts";
+import { createDemoBridge } from "./wizard-demo.ts";
+import { mountWizard } from "./wizard-ui.ts";
 
 const assets = {
   idle: { frames: ["/demo/idle.svg"], fps: 1, loop: true },
@@ -23,7 +25,7 @@ for (const clip of Object.values(assets)) for (const uri of clip.frames) {
 }
 const halfWidth = 48, halfHeight = 37;
 const bounds = () => ({ width: stage.clientWidth, height: stage.clientHeight, halfWidth, halfHeight });
-const runtime = new Runtime(assets, bounds(), { x: stage.clientWidth / 2, y: stage.clientHeight - halfHeight });
+let runtime = new Runtime(assets, bounds(), { x: stage.clientWidth / 2, y: stage.clientHeight - halfHeight });
 let dpr = 1;
 let lastDraw = "";
 function resize() {
@@ -66,6 +68,12 @@ if (inTauri) {
     if ((e as PointerEvent).button === 0) void nativeWindow.startDragging().catch(console.error);
   });
 }
+mountWizard(createDemoBridge(assets), (clips) => {
+  const snapshot = runtime.snapshot();
+  runtime = new Runtime({ ...clips, landed: assets.landed }, bounds(), snapshot);
+  runtime.setFollowing(follow.getAttribute("aria-pressed") === "true");
+  lastDraw = "";
+});
 let last = performance.now(), oldPose: Pose = "idle";
 function draw(now: number) {
   const s = runtime.tick(now - last);

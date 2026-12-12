@@ -3,9 +3,46 @@
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI 桌宠</title><link rel="stylesheet" href="/src/shell.css"></head>
 <body>
   <main>
-    <header><span>AI 桌宠 · 合成演示素材</span><button id="follow" type="button" aria-pressed="false">跟随</button><button id="close" type="button" aria-label="退出">×</button></header>
+    <header><span>AI 桌宠 · 合成演示素材</span><button id="open-wizard" type="button">创角</button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="close" type="button" aria-label="退出">×</button></header>
     <canvas id="stage" aria-label="宠物动作区域"></canvas>
     <footer><output id="pose" role="status">待机</output><span>点击摸头 · 按住拖拽</span></footer>
   </main>
+  <dialog id="wizard" aria-labelledby="wizard-title">
+    <article>
+      <h2 id="wizard-title">创角引导</h2>
+      <p class="wizard-note">本地流程演示：图片只在本次会话预览；候选和动作是内置合成素材，不会调用模型。装到窗口仅用于试播，不保存到磁盘。</p>
+      <h3>1. 选择两张参考图</h3>
+      <div class="wizard-grid">
+        <section>
+          <label for="ref-threeView">三视图拼图</label>
+          <input id="ref-threeView" type="file" accept="image/png,image/jpeg,image/webp">
+          <img id="preview-threeView" alt="三视图拼图预览" hidden>
+          <output id="detail-threeView" aria-live="polite">未选择</output>
+        </section>
+        <section>
+          <label for="ref-front">独立正视图</label>
+          <input id="ref-front" type="file" accept="image/png,image/jpeg,image/webp">
+          <img id="preview-front" alt="独立正视图预览" hidden>
+          <output id="detail-front" aria-live="polite">未选择</output>
+        </section>
+      </div>
+      <h3>2. 预览并确认母版</h3>
+      <section>
+        <img id="master-preview" alt="合成母版候选预览" hidden>
+        <output id="master-status" aria-live="polite">待处理</output>
+        <button id="master-generate" type="button">加载母版演示</button>
+        <button id="master-accept" type="button">确认母版</button>
+        <button id="master-discard" type="button" hidden>丢弃候选</button>
+      </section>
+      <h3>3. 逐项预览、重试和确认动作</h3>
+      <div id="action-list" class="wizard-grid"></div>
+      <div class="wizard-actions">
+        <button id="wizard-publish" type="button">装到窗口试播</button>
+        <button id="wizard-cancel-job" type="button" hidden>取消当前操作</button>
+        <button id="wizard-reset" type="button">清空本次创角</button>
+        <button id="wizard-close" type="button">关闭</button>
+      </div>
+    </article>
+  </dialog>
   <script type="module" src="/src/shell.ts"></script>
 </body></html>
