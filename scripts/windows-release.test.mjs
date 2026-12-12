@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { changelog, checkSignatureKey, checkSignatureVersion, feed, overlay, updateManifest, versionFor } from './windows-release.mjs';
+import { createHash } from 'node:crypto';
+import { changelog, checkSignatureKey, checkSignatureVersion, feed, matchSignedProvenance, overlay, updateManifest, versionFor } from './windows-release.mjs';
 
 const b64 = (s) => Buffer.from(s).toString('base64');
 const dummyPubkey = b64('untrusted comment: minisign public key: fixture\nAAAA\n');
@@ -48,4 +49,20 @@ test('release staging rejects a signing key different from the installed public 
   const sig = (k) => b64('untrusted comment: signature\n'+part(74,k)+'\ntrusted comment: version:0.1.3\nAAAA');
   assert.doesNotThrow(() => checkSignatureKey(sig(1),pub));
   assert.throws(() => checkSignatureKey(sig(2),pub),/differs/);
+});
+
+test('publish checks source run, archive, installer and signature identities', () => {
+  const identity = {
+    schema: 1, repo: 'blackSnack/ai-desktop-pet', sha: 'a'.repeat(40),
+    version: '0.1.3', runId: '4', runNumber: '3', runAttempt: '2',
+    publicKeySha256: '1'.repeat(64), handoffArtifactId: '200', handoffArchiveSha256: '2'.repeat(64)
+  };
+  const signature = fixtureSignature(identity.version), digest = '3'.repeat(64);
+  const proof = {...identity, mode: 'signed', digest, signatureSha256: createHash('sha256').update(signature).digest('hex')};
+  assert.doesNotThrow(() => matchSignedProvenance(proof, identity, digest, signature));
+  for (const [field, wrong] of Object.entries({
+    runId: '5', runAttempt: '1', version: '0.1.2', sha: 'b'.repeat(40),
+    handoffArtifactId: '201', handoffArchiveSha256: '4'.repeat(64), publicKeySha256: '4'.repeat(64),
+    digest: '5'.repeat(64), signatureSha256: '6'.repeat(64), mode: 'release-candidate', extra: true
+  })) assert.throws(() => matchSignedProvenance({...proof, [field]: wrong}, identity, digest, signature));
 });

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyUpdateDigest } from './check-updater-signature.mjs';
 
 export const repo = 'blackSnack/ai-desktop-pet';
 export const feed = 'https://github.com/'+repo+'/releases/latest/download/latest.json';
@@ -102,8 +103,29 @@ const envSha = () => {
   return sha;
 };
 
+function exactEventIdentity() {
+  const sha = envSha();
+  checked(process.env.GITHUB_REPOSITORY === repo && process.env.GITHUB_EVENT_NAME === 'push' &&
+    process.env.GITHUB_REF === 'refs/heads/main' && git('rev-parse','HEAD') === sha,
+    'Release build and publication require this exact repository main push.');
+  const runId = process.env.GITHUB_RUN_ID, runNumber = process.env.GITHUB_RUN_NUMBER, runAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  checked([runId, runNumber, runAttempt].every(x => /^[1-9]\d{0,20}$/.test(x ?? '')), 'Invalid GitHub run identity.');
+  const key = process.env.TAURI_UPDATER_PUBLIC_KEY?.trim();
+  const version = versionFor(runNumber);
+  overlay('signed', version, key);
+  return {schema:1,repo,sha,version,runId,runNumber,runAttempt,publicKeySha256:hash(key)};
+}
+
+export function matchSignedProvenance(actual, expected, digest, signature) {
+  checked(actual && typeof actual === 'object' && !Array.isArray(actual) &&
+    Object.keys(actual).length === Object.keys(expected).length + 3 &&
+    Object.entries(expected).every(([key, value]) => Object.hasOwn(actual, key) && actual[key] === value) &&
+    actual.mode === 'signed' && actual.digest === digest && actual.signatureSha256 === hash(signature),
+    'Package signer provenance mismatch.');
+}
+
 async function stage(mode, directory) {
-  checked(mode === 'preview' || mode === 'signed', 'Unknown build mode.');
+  checked(mode === 'preview' || mode === 'release', 'Unknown build mode.');
   const sha = envSha();
   checked(git('rev-parse', 'HEAD') === sha, 'Build checkout differs from the event SHA.');
   const out = path.join(process.env.CARGO_TARGET_DIR, 'release', 'bundle', 'nsis');
@@ -111,28 +133,27 @@ async function stage(mode, directory) {
   checked(candidates.length === 1 && candidates[0].includes('x64'), 'Expected exactly one x64 NSIS installer.');
   await fs.mkdir(directory, {recursive:true});
   const old = path.join(out, candidates[0]);
-  const name = mode === 'signed' ? installerName : 'ai-desktop-pet-unsigned-preview-windows-x64.exe';
-  await fs.copyFile(old, path.join(directory, name));
-  const version = mode === 'signed' ? versionFor(process.env.GITHUB_RUN_NUMBER) : null;
-  const digest = hash(await fs.readFile(old));
-  let signatureSha256 = null;
-  if (mode === 'signed') {
-    const sig = checkSignatureVersion((await fs.readFile(old+'.sig', 'utf8')).trim(), version);
-    checkSignatureKey(sig,process.env.TAURI_UPDATER_PUBLIC_KEY?.trim());
-    await fs.writeFile(path.join(directory, name+'.sig'), sig+'\n');
-    signatureSha256 = hash(sig);
+  const name = mode === 'release' ? installerName : 'ai-desktop-pet-unsigned-preview-windows-x64.exe';
+  const installer = path.join(directory, name);
+  await fs.copyFile(old, installer);
+  const bytes = await fs.readFile(installer);
+  const digest = hash(bytes);
+  if (mode === 'release') {
+    checked(bytes.length <= 160 * 1024 * 1024 && bytes.subarray(0, 2).toString('ascii') === 'MZ', 'Invalid release installer.');
+    await writeJson(path.join(directory,'package-provenance.json'), {
+      ...exactEventIdentity(), mode:'release-candidate', digest, signatureSha256:null
+    });
+  } else {
+    await writeJson(path.join(directory,'package-provenance.json'), {sha, version:null, mode, digest, signatureSha256:null});
   }
   await fs.writeFile(path.join(directory,'SHA256SUMS.txt'), digest+'  '+name+'\n');
-  await writeJson(path.join(directory,'package-provenance.json'), {sha, version, mode, digest, signatureSha256});
 }
 
 async function publish(directory) {
-  const sha = envSha();
-  checked(process.env.GITHUB_REPOSITORY === repo && process.env.GITHUB_EVENT_NAME === 'push' &&
-    process.env.GITHUB_REF === 'refs/heads/main' && git('rev-parse','HEAD') === sha, 'Publication is restricted to this repository main push.');
+  const identity = exactEventIdentity();
+  const {sha, version} = identity;
   const current = () => gh('api','repos/'+repo+'/git/ref/heads/main','--jq','.object.sha');
   const latest = () => ghOptional('api','repos/'+repo+'/releases/latest');
-  const version = versionFor(process.env.GITHUB_RUN_NUMBER);
   const tag = 'v'+version;
   const resolveTag = (candidate) => {
     checked(/^v0\.1\.[1-9]\d{0,4}$/.test(candidate), 'Unexpected release tag.');
@@ -149,10 +170,19 @@ async function publish(directory) {
   const file = path.join(directory,installerName);
   const sigFile = file+'.sig';
   const signature = checkSignatureVersion((await fs.readFile(sigFile,'utf8')).trim(),version);
-  const digest = hash(await fs.readFile(file));
-  checked(provenance.sha === sha && provenance.mode === 'signed' && provenance.version === version &&
-    digest === provenance.digest && hash(signature) === provenance.signatureSha256 &&
-    (await fs.readFile(shaFile,'utf8')).trim() === digest+'  '+installerName, 'Package provenance mismatch.');
+  const bytes = await fs.readFile(file);
+  checked(bytes.length <= 160 * 1024 * 1024 && bytes.subarray(0, 2).toString('ascii') === 'MZ', 'Invalid release installer.');
+  const digest = hash(bytes);
+  const handoffArtifactId = process.env.EXPECTED_BUILD_ARTIFACT_ID;
+  const handoffArchiveSha256 = process.env.EXPECTED_BUILD_ARCHIVE_SHA256;
+  checked(/^[1-9]\d{0,20}$/.test(handoffArtifactId ?? '') && /^[0-9a-f]{64}$/.test(handoffArchiveSha256 ?? ''),
+    'Missing source build archive identity.');
+  matchSignedProvenance(provenance, {...identity, handoffArtifactId, handoffArchiveSha256}, digest, signature);
+  checked((await fs.readFile(shaFile,'utf8')).trim() === digest+'  '+installerName, 'Package checksum mismatch.');
+  // The actual NSIS bytes and bound version must verify against the channel key
+  // before making any public release or updater-manifest write.
+  verifyUpdateDigest(createHash('blake2b512').update(bytes).digest(),
+    process.env.TAURI_UPDATER_PUBLIC_KEY.trim(), signature, version);
   const assets = ['latest.json', installerName, installerName+'.sig', 'SHA256SUMS.txt', 'package-provenance.json'];
   const ghr = (...args) => gh(...args,'--repo',repo);
   const release = () => ghOptional('release','view',tag,'--repo',repo,'--json','isDraft,targetCommitish,assets');
