@@ -29,6 +29,22 @@ public static class PetHitTest {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
   [DllImport("user32.dll")] public static extern IntPtr WindowFromPhysicalPoint(Point p);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [StructLayout(LayoutKind.Sequential)] public struct MouseInput {
+    public int dx,dy; public uint data, flags, time; public UIntPtr extra;
+  }
+  [StructLayout(LayoutKind.Sequential)] public struct Input { public uint kind; public MouseInput mouse; }
+  [DllImport("user32.dll")] public static extern uint SendInput(uint count, Input[] input, int bytes);
+  public static bool Click(Point p) {
+    if (!SetCursorPos(p.x, p.y)) return false;
+    var down = new Input { mouse = new MouseInput { flags = 0x0002 } };
+    var up = new Input { mouse = new MouseInput { flags = 0x0004 } };
+    var bytes = Marshal.SizeOf(typeof(Input));
+    uint sent = SendInput(2, new Input[] { down, up }, bytes);
+    if (sent == 1) SendInput(1, new Input[] { up }, bytes);
+    return sent == 2;
+  }
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
   public static IntPtr Find(int owner) {
     IntPtr result = IntPtr.Zero;
@@ -60,15 +76,21 @@ if ($overlay -eq [IntPtr]::Zero) { throw 'Pet overlay not visible' }
 if (([PetHitTest]::GetWindowLongW($overlay, -20) -band 0x80020) -ne 0x80020) {
   throw 'Visible pet HWND does not have layered click-through styles'
 }
+$originalCursor = [PetHitTest+Point]::new()
+if (-not [PetHitTest]::GetCursorPos([ref]$originalCursor)) { throw 'No interactive GitHub runner desktop' }
 $canary = [Windows.Forms.Form]::new()
+$received = @{down=0;up=0}
 try {
   $canary.Text = 'AI Desktop Pet CI independent click target'
   $canary.FormBorderStyle = 'None'
   $canary.ShowInTaskbar = $false
   $canary.TopMost = $true
+  $canary.add_MouseDown({ param($sender,$event) if ($event.Button -eq 'Left') { $received.down++ } })
+  $canary.add_MouseUp({ param($sender,$event) if ($event.Button -eq 'Left') { $received.up++ } })
   $canary.Show()
   # Place the visible canary immediately below the follow surface in z-order.
-  # No global input or cursor manipulation; query Win32's actual hit target.
+  # The HWND check cannot stand in for physical input. The first six valid
+  # pairs also drive left down/up through Win32 on this disposable CI desktop.
   $ok = 0
   for ($i=0; $i -lt 8; $i++) {
     $rect = [PetHitTest+Rect]::new()
@@ -83,18 +105,37 @@ try {
     $passed = $true
     # Upper blank corner and center of the sprite's draw box (x=78,y=97
     # at 156x144), across the dedicated top-level pet window.
+    $positions = @()
     foreach ($sample in @(@{x=.10;y=.12},@{x=.50;y=.67})) {
       $p = [PetHitTest+Point]::new()
       $p.x = $rect.left + [int]($width*$sample.x)
       $p.y = $rect.top + [int]($height*$sample.y)
       $hwnd = [PetHitTest]::WindowFromPhysicalPoint($p)
       if ([PetHitTest]::GetAncestor($hwnd, 2) -ne $canary.Handle) { $passed = $false }
+      $positions += $p
     }
-    if ($passed) { $ok++ }
+    if ($passed) {
+      foreach ($p in $positions) {
+        $baselineDown=$received.down
+        $baselineUp=$received.up
+        if (-not [PetHitTest]::Click($p)) { throw 'Win32 input unavailable on the hosted desktop' }
+        $limit = [DateTime]::UtcNow.AddMilliseconds(1200)
+        do {
+          [Windows.Forms.Application]::DoEvents()
+          if ($received.down -gt $baselineDown -and $received.up -gt $baselineUp) { break }
+          Start-Sleep -Milliseconds 15
+        } while ([DateTime]::UtcNow -lt $limit)
+        if ($received.down -ne ($baselineDown+1) -or $received.up -ne ($baselineUp+1)) {
+          throw 'Independent underlying application did not receive exactly one physical left-down and left-up'
+        }
+      }
+      $ok++
+    }
     Start-Sleep -Milliseconds 50
   }
   if ($ok -lt 6) { throw 'Windows did not route both pet rectangle points to the underlying canary' }
-  Write-Output "Win32 overlay hit-test: both blank and sprite-region points reached independent canary, $ok/8 samples"
+  Write-Output "Win32 overlay hit-test and SendInput: blank and sprite-region clicks reached independent canary, $ok/8 paired checks, $($received.down) down and $($received.up) up."
 } finally {
   $canary.Dispose()
+  [void][PetHitTest]::SetCursorPos($originalCursor.x,$originalCursor.y)
 }
