@@ -3,7 +3,7 @@ name: Installed Windows update (isolated HTTPS)
 on:
   push:
     branches: [ci/installed-update]
-    paths: ['scripts/installed-update.*']
+    paths: ['scripts/installed-update.ps1', 'scripts/drive-installed-update.mjs', 'scripts/seed-update-profile.py']
 
 permissions:
   contents: read
@@ -30,6 +30,11 @@ jobs:
           npm ci --no-audit --no-fund
           cargo fetch --locked --manifest-path src-tauri/Cargo.toml
           node --test scripts/check-updater-signature.test.mjs
-      - name: Exercise installed update UI with a disposable signer
+      - name: Compile and sign isolated Windows pair
+        timeout-minutes: 22
         shell: pwsh
-        run: ./scripts/installed-update.ps1
+        run: ./scripts/installed-update.ps1 -Phase Build
+      - name: Exercise installed update UI and verify restart
+        timeout-minutes: 6
+        shell: pwsh
+        run: ./scripts/installed-update.ps1 -Phase Exercise
