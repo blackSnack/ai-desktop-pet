@@ -137,10 +137,11 @@ async function check(page, expected) {
 }
 function installedPid() {
   const output = execFileSync('pwsh', ['-NoProfile', '-Command',
-    "Get-Process ai-desktop-pet | Where-Object Path -eq $env:PET_TEST_BINARY | Select-Object -ExpandProperty Id"],
-    {encoding: 'utf8'});
-  const pid = Number(output.trim());
-  return Number.isInteger(pid) && pid > 0 ? pid : 0;
+    "$ErrorActionPreference='Stop'; @(Get-Process -Name ai-desktop-pet -ErrorAction SilentlyContinue | Where-Object Path -eq $env:PET_TEST_BINARY) | Select-Object -ExpandProperty Id; exit 0"],
+    {encoding: 'utf8', timeout: 5000, windowsHide: true}).trim();
+  if (!output) return 0; // Expected after launcher exits, before NSIS relaunch.
+  assert.match(output, /^[1-9][0-9]*$/, 'Expected exactly one installed app process');
+  return Number(output);
 }
 
 server.listen(38443, '127.0.0.1');
@@ -180,15 +181,22 @@ try {
   const closed = page.waitForEvent('close', { timeout: 120000 });
   await install.click({noWaitAfter: true});
   await closed;
+  assert.deepEqual(requests.slice(beforeGood).filter(value => value !== 'current:check'), ['good:check', 'good:download']);
+  report('Correct signer: exact NSIS bytes downloaded, old WebView2 closed; awaiting installer relaunch.');
   scenario = 'current';
   let pid = 0;
+  let observedGap = false;
   const restartDeadline = Date.now() + 45000;
   do {
     pid = installedPid();
+    if (pid === 0 && !observedGap) {
+      observedGap = true;
+      console.log('Installer restart gap: no app at the installed path yet');
+    }
     if (pid > 0 && pid !== app.pid) break;
     await delay(500);
   } while (Date.now() < restartDeadline);
-  assert.ok(pid > 0 && pid !== app.pid, 'Installer did not relaunch the upgraded process');
+  assert.ok(pid > 0 && pid !== app.pid, 'Installer did not relaunch the upgraded process at the original installed path within 45 seconds; the harness does not start it');
   const restarted = await openUpdates('0.1.2', pid);
   assert.equal(snapshot(), before);
   assert.deepEqual(requests.slice(beforeGood).filter(value => value !== 'current:check'), ['good:check', 'good:download']);
