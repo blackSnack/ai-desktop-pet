@@ -1,0 +1,398 @@
+name: Windows package and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# PR code never receives signing material or a write token.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preview:
+    name: Windows x64 preview (unsigned)
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      runnable: ${{ steps.scope.outputs.runnable }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check that native sources exist
+        id: scope
+        shell: pwsh
+        run: |
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'pet-target')" >> $env:GITHUB_ENV
+          if ((Test-Path package.json) -and (Test-Path src-tauri/Cargo.toml)) {
+            'runnable=true' >> $env:GITHUB_OUTPUT
+          } else {
+            'runnable=false' >> $env:GITHUB_OUTPUT
+            'Docs-only commit. No Windows application to package.' >> $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.scope.outputs.runnable == 'true'
+        with:
+          node-version: '24'
+      - name: Build and verify Windows preview
+        if: steps.scope.outputs.runnable == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          node --version
+          node --test scripts/windows-release.test.mjs
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm test
+          & '.\node_modules\.bin\playwright.cmd' install chromium
+          npm run test:ui
+          if (Test-Path crates/pet-gateway/Cargo.toml) {
+            cargo test --locked --manifest-path crates/pet-gateway/Cargo.toml
+          }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          $config = Join-Path $env:RUNNER_TEMP 'pet-preview.json'
+          node scripts/windows-release.mjs config preview $config
+          npm run tauri -- build --ci --bundles nsis --config $config -- --locked
+          $artifact = Join-Path $env:RUNNER_TEMP 'pet-preview'
+          node scripts/windows-release.mjs stage preview $artifact
+          New-Item -ItemType Directory -Force (Join-Path $artifact 'lockfile-candidates') | Out-Null
+          foreach ($file in @('package-lock.json','src-tauri/Cargo.lock','crates/pet-gateway/Cargo.lock')) {
+            if (Test-Path $file) {
+              $name = $file -replace '/','-'
+              Copy-Item $file (Join-Path $artifact "lockfile-candidates/$name")
+            }
+          }
+          'Unsigned preview: manual install only. Not eligible for automatic updates.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Smoke-test the standard unsigned installer on disposable Windows
+        if: steps.scope.outputs.runnable == 'true'
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./scripts/smoke-windows-preview.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'pet-preview')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.scope.outputs.runnable == 'true'
+        with:
+          name: windows-x64-unsigned-preview-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pet-preview
+          if-no-files-found: error
+          retention-days: 7
+
+  native_wizard_harness:
+    name: Same-source Windows synthetic MAGPIE wizard (not distributed)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Build temporary WebView2 harness without bundling
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-msvc
+          npm ci --no-audit --no-fund
+          $root = Join-Path $env:RUNNER_TEMP ("pet-native-harness-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $root | Out-Null
+          $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+          $port = node scripts/native-magpie-harness-config.mjs $root
+          $config = Join-Path $root 'tauri-harness.json'
+          npm run tauri -- build --ci --no-bundle --config $config -- --locked
+          node scripts/smoke-native-magpie.mjs (Join-Path $env:CARGO_TARGET_DIR 'release/ai-desktop-pet.exe') $port
+          'Verified on a CI-only same-source binary, not the distributed installer. No real MAGPIE request or signed update.' >> $env:GITHUB_STEP_SUMMARY
+
+  release_build:
+    name: Build unsigned installer for the signed channel
+    needs: preview
+    if: github.repository == 'blackSnack/ai-desktop-pet' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.WINDOWS_RELEASE_ENABLED == 'true' && needs.preview.outputs.runnable == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      installer_digest: ${{ steps.stage.outputs.installer_digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Confirm release prerequisites (no signing environment or key)
+        id: gate
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'pet-target')" >> $env:GITHUB_ENV
+          $tracked = @(git ls-files -- package-lock.json src-tauri/Cargo.lock)
+          $updater = Select-String -Path src-tauri/Cargo.toml -Pattern '^tauri-plugin-updater\s*=' -Quiet
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBLIC_KEY) -or
+              $tracked.Count -ne 2 -or -not $updater) {
+            'ready=false' >> $env:GITHUB_OUTPUT
+            'Release build needs the repository updater public key, client plugin and both reviewed lockfiles. Unsigned preview is available.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          'ready=true' >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          node-version: '24'
+      - name: Build release installer without signing secrets
+        id: stage
+        if: steps.gate.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          PET_SIGNED_UPDATER: '1'
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-msvc
+          npm ci --no-audit --no-fund
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+          $env:CARGO_NET_OFFLINE = 'true'
+          $config = Join-Path $env:RUNNER_TEMP 'pet-signed-channel.json'
+          node scripts/windows-release.mjs config signed $config
+          npm run tauri -- build --ci --bundles nsis --config $config -- --locked
+          $handoff = Join-Path $env:RUNNER_TEMP 'pet-release-unsigned'
+          node scripts/windows-release.mjs stage release $handoff
+          $digest = (Get-FileHash (Join-Path $handoff 'ai-desktop-pet-windows-x64-setup.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          "installer_digest=$digest" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          name: windows-x64-release-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pet-release-unsigned
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign the verified NSIS file on a fresh runner
+    needs: release_build
+    if: github.repository == 'blackSnack/ai-desktop-pet' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.WINDOWS_RELEASE_ENABLED == 'true' && needs.release_build.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: windows-release
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+      asset: ${{ steps.gate.outputs.asset }}
+    steps:
+      # No source checkout, project scripts, caches, or builds in this job.
+      - name: Confirm signing secret exists
+        id: gate
+        shell: bash
+        env:
+          SIGNING_KEY_PRESENT: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$SIGNING_KEY_PRESENT" != 'true' ]]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo 'Release signing key not configured. No update was published.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+          echo "asset=windows-x64-signed-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Verify the exact same-run unsigned handoff
+        if: steps.gate.outputs.ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.release_build.outputs.artifact_id }}
+          ARCHIVE_SHA256: ${{ needs.release_build.outputs.artifact_digest }}
+          INSTALLER_SHA256: ${{ needs.release_build.outputs.installer_digest }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,20}$ ]]
+          [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$INSTALLER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          scratch="$(mktemp -d "$RUNNER_TEMP/pet-sign.XXXXXXXX")"
+          chmod 700 "$scratch"
+          echo "PET_SIGN_ROOT=$scratch" >> "$GITHUB_ENV"
+          # Fail closed if the named secret environment was created without
+          # a deployment rule, or its only permitted branch is no longer main.
+          gh api "repos/$GITHUB_REPOSITORY/environments/windows-release" | jq -e \
+            '.name == "windows-release" and .deployment_branch_policy.custom_branch_policies == true and .deployment_branch_policy.protected_branches == false' > /dev/null
+          gh api "repos/$GITHUB_REPOSITORY/environments/windows-release/deployment-branch-policies" | jq -e \
+            '.total_count == 1 and (.branch_policies | length) == 1 and .branch_policies[0].name == "main" and (.branch_policies[0].type // "branch") == "branch"' > /dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > "$scratch/metadata.json"
+          # Authenticate provenance before spending time downloading any payload.
+          python -I - "$scratch/metadata.json" <<'PY'
+          import json, os, sys
+          e = os.environ
+          m = json.load(open(sys.argv[1], encoding='utf-8'))
+          run = m.get("workflow_run") or {}
+          expected = f"windows-x64-release-candidate-{e['GITHUB_SHA']}-{e['GITHUB_RUN_ATTEMPT']}"
+          assert m.get("id") == int(e["ARTIFACT_ID"]) and m.get("name") == expected
+          assert m.get("expired") is False and 1 <= m["size_in_bytes"] <= 160 * 1024 * 1024
+          assert m.get("digest") == "sha256:" + e["ARCHIVE_SHA256"]
+          assert run.get("id") == int(e["GITHUB_RUN_ID"])
+          assert run.get("repository_id") == run.get("head_repository_id") == int(e["GITHUB_REPOSITORY_ID"])
+          assert run.get("head_branch") == "main" and run.get("head_sha") == e["GITHUB_SHA"]
+          PY
+          # Exit on failure; GitHub API supplies the same-run asset by exact ID.
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$scratch/input.zip"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$scratch/input.zip" | sha256sum --check --status
+          python -I - "$scratch" <<'PY'
+          import base64, hashlib, json, os, pathlib, re, stat, sys, zipfile
+          e = os.environ
+          root = pathlib.Path(sys.argv[1])
+          installer = "ai-desktop-pet-windows-x64-setup.exe"
+          expected = {installer: 160 * 1024 * 1024, "SHA256SUMS.txt": 512, "package-provenance.json": 4096}
+          assert re.fullmatch(r"[1-9][0-9]{0,4}", e["GITHUB_RUN_NUMBER"]) and int(e["GITHUB_RUN_NUMBER"]) <= 65535
+          version = "0.1." + e["GITHUB_RUN_NUMBER"]
+          key = e["TAURI_UPDATER_PUBLIC_KEY"].strip()
+          assert 1 <= len(base64.b64decode(key, validate=True)) <= 4096
+          key_hash = hashlib.sha256(key.encode()).hexdigest()
+          with zipfile.ZipFile(root / "input.zip") as archive:
+              files = archive.infolist()
+              assert len(files) == len(expected) and set(archive.namelist()) == set(expected)
+              for entry in files:
+                  kind = stat.S_IFMT(entry.external_attr >> 16)
+                  assert not entry.is_dir() and kind in (0, stat.S_IFREG)
+                  assert 1 <= entry.file_size <= expected[entry.filename]
+              provenance = json.loads(archive.read("package-provenance.json"))
+              expected_meta = dict(schema=1, repo=e["GITHUB_REPOSITORY"], sha=e["GITHUB_SHA"],
+                  version=version, mode="release-candidate", digest=e["INSTALLER_SHA256"], signatureSha256=None,
+                  runId=e["GITHUB_RUN_ID"], runNumber=e["GITHUB_RUN_NUMBER"], runAttempt=e["GITHUB_RUN_ATTEMPT"],
+                  publicKeySha256=key_hash)
+              assert provenance == expected_meta and type(provenance["schema"]) is int
+              assert archive.read("SHA256SUMS.txt").decode("ascii").strip() == e["INSTALLER_SHA256"] + "  " + installer
+              out = root / "signed"
+              out.mkdir(mode=0o700)
+              stamp = hashlib.sha256()
+              with archive.open(installer) as source, open(out / installer, "xb") as target:
+                  for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                      stamp.update(chunk)
+                      target.write(chunk)
+              assert stamp.hexdigest() == e["INSTALLER_SHA256"]
+              with open(out / installer, "rb") as package:
+                  assert package.read(2) == b"MZ"
+              (out / "SHA256SUMS.txt").write_text(e["INSTALLER_SHA256"] + "  " + installer + "\n", encoding="ascii")
+              (root / "verified.json").write_text(json.dumps({**expected_meta,
+                  "handoffArtifactId": e["ARTIFACT_ID"], "handoffArchiveSha256": e["ARCHIVE_SHA256"]}), encoding="utf-8")
+              (root / "version.txt").write_text(version + "\n", encoding="ascii")
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          node-version: '24'
+      - name: Prepare the checksum-pinned official signer (no private key)
+        if: steps.gate.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same CLI version as the reviewed package-lock.json; only the official
+          # Linux x64 N-API binary, verified before extraction, never npm scripts.
+          bundle="$PET_SIGN_ROOT/tauri-cli.tgz"
+          curl --proto '=https' --proto-redir '=https' --max-time 120 --fail --silent --show-error --location \
+            'https://registry.npmjs.org/@tauri-apps/cli-linux-x64-gnu/-/cli-linux-x64-gnu-2.13.0.tgz' -o "$bundle"
+          openssl dgst -sha512 -binary "$bundle" | openssl base64 -A | grep -Fxq \
+            'Riq+64bPGAFoLjgnqcslFIb0Rijnm5oCjLCX6xZETWClNPMADmHflCyNwLO7XO3s97Uv6ZX2yTnpwULAyII08A=='
+          tar -xOzf "$bundle" package/cli.linux-x64-gnu.node > "$PET_SIGN_ROOT/signer.node"
+          # Check the expected binding on this fresh runner before loading the key.
+          node -e 'if (typeof require(process.argv[1]).run !== "function") process.exit(1)' "$PET_SIGN_ROOT/signer.node"
+      - name: Sign only the verified installer
+        if: steps.gate.outputs.ready == 'true'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$PET_SIGN_ROOT"
+          version="$(cat version.txt)"
+          [[ "$version" =~ ^0\.1\.[1-9][0-9]{0,4}$ ]]
+          installer="$PET_SIGN_ROOT/signed/ai-desktop-pet-windows-x64-setup.exe"
+          # Suppress the signer’s native messages. Never substitute package scripts or binaries.
+          if ! node - "$PET_SIGN_ROOT/signer.node" "$version" "$installer" > /dev/null 2>&1 <<'JS'
+          const [modulePath, version, installer] = process.argv.slice(2);
+          require(modulePath).run(["signer", "sign", "--app-version", version, installer], "tauri", err => {
+            if (err) process.exitCode = 1;
+          });
+          JS
+          then
+            echo 'Official signer failed. No updater assets were published.' >&2
+            exit 1
+          fi
+          test -s "$installer.sig"
+      - name: Seal signed output metadata (no private key)
+        if: steps.gate.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - "$PET_SIGN_ROOT" <<'PY'
+          import base64, hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          out = root / "signed"
+          provenance = json.loads((root / "verified.json").read_text(encoding="utf-8"))
+          installer = out / "ai-desktop-pet-windows-x64-setup.exe"
+          with installer.open("rb") as package:
+              assert hashlib.file_digest(package, "sha256").hexdigest() == provenance["digest"]
+          signature_path = installer.with_suffix(".exe.sig")
+          assert 1 <= signature_path.stat().st_size <= 8192
+          signature = signature_path.read_text(encoding="ascii").strip()
+          decoded = base64.b64decode(signature, validate=True).decode("utf-8").splitlines()
+          assert len(decoded) == 4 and decoded[2].startswith("trusted comment: ")
+          assert [x for x in decoded[2][17:].split("\t") if x.startswith("version:")] == ["version:" + provenance["version"]]
+          provenance["signatureSha256"] = hashlib.sha256(signature.encode()).hexdigest()
+          provenance["mode"] = "signed"
+          (out / "package-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          name: ${{ steps.gate.outputs.asset }}
+          path: ${{ env.PET_SIGN_ROOT }}/signed
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish verified Windows update
+    needs: [release_build, sign]
+    if: github.repository == 'blackSnack/ai-desktop-pet' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.WINDOWS_RELEASE_ENABLED == 'true' && needs.sign.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # Serialize only feed promotion, never Windows builds. A replaced pending
+    # publication keeps its per-commit package in Actions and the next release
+    # notes span all intervening first-parent commits.
+    concurrency:
+      group: ai-desktop-pet-windows-feed
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.sign.outputs.asset }}
+          path: ${{ runner.temp }}/pet-signed
+      - name: Verify payload and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          EXPECTED_BUILD_ARTIFACT_ID: ${{ needs.release_build.outputs.artifact_id }}
+          EXPECTED_BUILD_ARCHIVE_SHA256: ${{ needs.release_build.outputs.artifact_digest }}
+        run: node scripts/windows-release.mjs publish "$RUNNER_TEMP/pet-signed"

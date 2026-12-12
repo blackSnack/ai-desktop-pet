@@ -1,0 +1,249 @@
+use serde::Serialize;
+
+#[cfg(windows)]
+use {
+    crate::windows_cursor::{sample_follow_window, FollowGate},
+    std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}, Mutex},
+    std::time::{Duration, Instant},
+    tauri::{Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder},
+};
+
+const OVERLAY: &str = "pet-overlay";
+
+#[derive(Default)]
+pub struct FollowState {
+    #[cfg(windows)]
+    enabled: AtomicBool,
+    #[cfg(windows)]
+    reserved: AtomicBool,
+    #[cfg(windows)]
+    transition: AtomicBool,
+    #[cfg(windows)]
+    generation: AtomicU64,
+    #[cfg(windows)]
+    mode_epoch: AtomicU64,
+    #[cfg(windows)]
+    last_tick: Mutex<Option<Instant>>,
+}
+
+#[cfg(windows)]
+impl FollowState {
+    fn set_enabled(&self, on: bool) {
+        self.enabled.store(false, SeqCst);
+        self.reserved.store(false, SeqCst);
+        self.generation.fetch_add(1, SeqCst);
+        self.mode_epoch.fetch_add(1, SeqCst);
+        self.enabled.store(on, SeqCst);
+        if let Ok(mut last) = self.last_tick.lock() { *last = None; }
+    }
+
+    fn mode(&self) -> FollowMode {
+        FollowMode { enabled: self.enabled.load(SeqCst), epoch: self.mode_epoch.load(SeqCst) }
+    }
+
+    fn gate(&self) -> FollowGate {
+        FollowGate {
+            explicitly_enabled: self.enabled.load(SeqCst),
+            motion_reserved: self.reserved.load(SeqCst),
+        }
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(SeqCst) == generation && self.gate().permits_sample()
+    }
+
+    fn step_elapsed(&self) -> Result<Option<Duration>, &'static str> {
+        let mut last = self.last_tick.lock().map_err(|_| "follow-unavailable")?;
+        let now = Instant::now();
+        let elapsed = last.map(|old| now.saturating_duration_since(old))
+            .unwrap_or(Duration::from_millis(50));
+        if elapsed < Duration::from_millis(45) { return Ok(None); }
+        *last = Some(now);
+        Ok(Some(elapsed))
+    }
+}
+
+#[cfg(windows)]
+struct Transition<'a>(&'a AtomicBool);
+#[cfg(windows)]
+impl Drop for Transition<'_> {
+    fn drop(&mut self) { self.0.store(false, SeqCst); }
+}
+
+#[cfg(windows)]
+fn place_overlay(overlay: &tauri::WebviewWindow, shell: &tauri::WebviewWindow) -> Result<(), &'static str> {
+    let monitor = shell.current_monitor().map_err(|_| "follow-placement-unavailable")?
+        .ok_or("follow-placement-unavailable")?;
+    let work = monitor.work_area();
+    let size = overlay.outer_size().map_err(|_| "follow-placement-unavailable")?;
+    // Only the padding is converted from logical to physical. Windows may
+    // update actual outer size on WM_DPICHANGED; the first motion then holds
+    // if the new rectangle cannot fit the active work area.
+    let scale = monitor.scale_factor();
+    if !scale.is_finite() || !(0.5..=8.0).contains(&scale) {
+        return Err("follow-placement-unavailable");
+    }
+    let overlay_scale = overlay.scale_factor().map_err(|_| "follow-placement-unavailable")?;
+    if !overlay_scale.is_finite() || !(0.5..=8.0).contains(&overlay_scale) {
+        return Err("follow-placement-unavailable");
+    }
+    let padding = (20.0 * scale).ceil() as i64;
+    let scaled = |n: u32| ((f64::from(n) * (scale / overlay_scale).max(1.0)).ceil()) as i64;
+    let dx = i64::from(work.size.width) - scaled(size.width) - padding;
+    let dy = i64::from(work.size.height) - scaled(size.height) - padding;
+    if size.width == 0 || size.height == 0 || dx < 0 || dy < 0 {
+        return Err("follow-placement-unavailable");
+    }
+    let x = i32::try_from(i64::from(work.position.x) + dx).map_err(|_| "follow-placement-unavailable")?;
+    let y = i32::try_from(i64::from(work.position.y) + dy).map_err(|_| "follow-placement-unavailable")?;
+    overlay.set_position(PhysicalPosition::new(x, y)).map_err(|_| "follow-placement-unavailable")
+}
+
+#[cfg(windows)]
+fn clear_follow(app: &tauri::AppHandle, state: &FollowState) {
+    state.set_enabled(false);
+    let _ = app.emit_to("main", "pet-follow-stopped", ());
+    let _ = app.emit_to(OVERLAY, "pet-follow-mode", state.mode());
+}
+
+/// A local, explicit UI control; no port, path, coordinate or credentials can
+/// be supplied. A separate hidden overlay is created lazily on Windows.
+#[tauri::command]
+pub async fn set_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHandle,
+    state: tauri::State<'_, FollowState>, enabled: bool) -> Result<bool, &'static str> {
+    if window.label() != "main" { return Err("follow-unavailable"); }
+    #[cfg(not(windows))]
+    { let _ = (app, state, enabled); Err("follow-unavailable") }
+    #[cfg(windows)]
+    {
+        state.transition.compare_exchange(false, true, SeqCst, SeqCst)
+            .map_err(|_| "follow-busy")?;
+        let _transition = Transition(&state.transition);
+        if !enabled {
+            clear_follow(&app, &state);
+            if let Some(overlay) = app.get_webview_window(OVERLAY) {
+                overlay.hide().map_err(|_| "follow-hide-failed")?;
+            }
+            return Ok(false);
+        }
+        let overlay = match app.get_webview_window(OVERLAY) {
+            Some(window) => window,
+            None => WebviewWindowBuilder::new(&app, OVERLAY, WebviewUrl::App("pet-overlay.html".into()))
+                .title("AI 桌宠 · 跟随")
+                .inner_size(156.0, 144.0)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .resizable(false)
+                .visible(false)
+                .skip_taskbar(true)
+                .focused(false)
+                .focusable(false)
+                .always_on_top(true)
+                .build().map_err(|_| "follow-unavailable")?,
+        };
+        place_overlay(&overlay, &window)?;
+        if overlay.show().is_err() || !overlay.is_visible().unwrap_or(false) {
+            clear_follow(&app, &state);
+            let _ = overlay.hide();
+            return Err("follow-unavailable");
+        }
+        state.set_enabled(true);
+        let _ = app.emit_to(OVERLAY, "pet-follow-mode", state.mode());
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct FollowMode { enabled: bool, epoch: u64 }
+
+#[tauri::command]
+pub fn desktop_follow_mode(window: tauri::WebviewWindow, state: tauri::State<'_, FollowState>) -> FollowMode {
+    #[cfg(not(windows))]
+    { let _ = (window, state); FollowMode::default() }
+    #[cfg(windows)]
+    { if window.label() == OVERLAY { state.mode() } else { FollowMode::default() } }
+}
+
+#[tauri::command]
+pub fn set_overlay_motion_reserved(window: tauri::WebviewWindow, state: tauri::State<'_, FollowState>,
+    reserved: bool, mode_epoch: u64) -> Result<(), &'static str> {
+    if window.label() != OVERLAY { return Err("follow-unavailable"); }
+    #[cfg(not(windows))]
+    { let _ = (state, reserved, mode_epoch); Err("follow-unavailable") }
+    #[cfg(windows)]
+    {
+        if state.enabled.load(SeqCst) && mode_epoch == state.mode_epoch.load(SeqCst) {
+            state.reserved.store(reserved, SeqCst);
+            state.generation.fetch_add(1, SeqCst);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum FollowReply {
+    Stopped,
+    Idle,
+    Hold,
+    Move { facing: i8 },
+}
+
+/// No raw coordinates cross the WebView boundary. The native sampler and
+/// placement are reachable only while this visible overlay is opted in.
+#[tauri::command]
+pub async fn tick_desktop_follow(window: tauri::WebviewWindow, app: tauri::AppHandle,
+    state: tauri::State<'_, FollowState>, mode_epoch: u64) -> Result<FollowReply, &'static str> {
+    if window.label() != OVERLAY { return Err("follow-unavailable"); }
+    #[cfg(not(windows))]
+    { let _ = (app, state, mode_epoch); Ok(FollowReply::Stopped) }
+    #[cfg(windows)]
+    {
+        if !state.enabled.load(SeqCst) || mode_epoch != state.mode_epoch.load(SeqCst) {
+            return Ok(FollowReply::Stopped);
+        }
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+            clear_follow(&app, &state);
+            return Ok(FollowReply::Stopped);
+        }
+        let epoch = state.generation.load(SeqCst);
+        if !state.is_current(epoch) { return Ok(FollowReply::Hold); }
+        let Some(elapsed) = state.step_elapsed()? else { return Ok(FollowReply::Hold); };
+        let movement = match sample_follow_window(&window, state.gate(), elapsed) {
+            Ok(movement) => movement,
+            Err(_) => {
+                clear_follow(&app, &state);
+                return Ok(FollowReply::Stopped);
+            }
+        };
+        let Some(movement) = movement else { return Ok(FollowReply::Idle); };
+        if !state.is_current(epoch) || !window.is_visible().unwrap_or(false) {
+            return Ok(FollowReply::Hold);
+        }
+        if window.set_position(movement.position).is_err() {
+            clear_follow(&app, &state);
+            return Ok(FollowReply::Stopped);
+        }
+        Ok(FollowReply::Move { facing: movement.facing })
+    }
+}
+
+pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    #[cfg(not(windows))]
+    let _ = (window, event);
+    #[cfg(windows)]
+    {
+        let app = window.app_handle();
+        match event {
+            tauri::WindowEvent::CloseRequested { .. } if window.label() == "main" => {
+                clear_follow(app, &app.state::<FollowState>());
+                if let Some(overlay) = app.get_webview_window(OVERLAY) { let _ = overlay.close(); }
+            }
+            tauri::WindowEvent::Destroyed if window.label() == OVERLAY => {
+                clear_follow(app, &app.state::<FollowState>());
+            }
+            _ => {}
+        }
+    }
+}
