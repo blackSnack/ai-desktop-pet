@@ -60,7 +60,7 @@ await writeFile(join(target, 'nsis-plugin.txt'),
   (await Promise.all(pluginNotices.map(async name => '==== '+name+' ====\n'+await read(join(pluginDir,name))))).join('\n\n'));
 
 
-const rawLock = await read('src-tauri/Cargo.lock');
+const rawLock = (await read('src-tauri/Cargo.lock')).replaceAll('\r\n', '\n');
 const inventory = await parse(join(evidence, 'dependency-inventory.json'));
 const mpl = inventory.cargo.filter(x => x.license?.includes('MPL-2.0') && x.scope === 'runtime-candidate');
 assert.deepEqual(mpl.map(x => x.name), ['cssparser','dtoa-short','option-ext','selectors']);
