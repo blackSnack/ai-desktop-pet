@@ -8,7 +8,7 @@
 - Rust `src-tauri/Cargo.lock` 有 498 项（含其他平台和工具）。Windows MSVC 同版本的 `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc` 用于真实目标依赖图，排除仅 dev 的边，保守列出 build/proc-macro 参与者。再以固定 cargo-about 针对同图抓取实际许可原文。未满足的许可证不能自动接受。Rust 检查程序本身不进产品。
 - `ring` 0.17.14 的 crate 表达式是 Apache-2.0 **AND** ISC，并另外列出 BoringSSL 和内嵌 polyfill 声明。人工核对 crate 的 LICENSE、LICENSE-BoringSSL 及适用的许可证/NOTICE 原文；不能把它泛化成一个 MIT 标签。
 - `rusqlite` 启用 `bundled`，`libsqlite3-sys` 原生静态链接 SQLite amalgamation。SQLite 核心为 public domain；Rust 包装器及其余原生代码仍须分开识别，不把整个组合当作 public domain。
-- Tauri 的 NSIS installer stub、每个嵌入 plugin、实际压缩模块、加载器/辅助 EXE/DLL 不一定在应用两套包管理图里。逐一比对 Tauri 锁定 bundler 版本、构建依赖和真实安装器文件；NSIS 核心 zlib/libpng，压缩模块可能另有条款。WebView2 Evergreen 下载模式不等于把 Chromium/WebView2 runtime 打进软件；用安装器实物确认下载 bootstrapper 模式及是否嵌入 Microsoft 组件。若换离线/固定模式须重新核对。
+- Tauri 的 NSIS installer stub、每个嵌入 plugin、实际压缩模块、加载器/辅助 EXE/DLL 不一定在应用两套包管理图里。已核对锁定 Tauri CLI 2.13.0 源码和真实预览 job 150658611120 的下载记录：该次使用了 NSIS 3.13 与 `nsis_tauri_utils` 0.6.1，因此还要审阅后者自己的 MIT OR Apache-2.0 和独立链接依赖。Tauri 的 NSIS 默认用 LZMA，NSIS 上游将其列为 CPL-1.0；不要在没有核对对应源/声明前忽略它。较简单的候选方案是对预览和发布显式锁成 Zlib，并重验安装、升级和体积，确认实际 stub 不含 LZMA 时再缩小声明范围。WebView2 默认 downloadBootstrapper 不等于把 WebView2 runtime 打进软件；MSVC 目标和默认不捆绑 VC runtime 均应通过安装器实物确认，不靠文档代替。
 - 检查 Rust 工具链静态链接运行库、MSVC CRT，以及审阅 Vite CSS、图片、字体等资源；只在确实嵌入时进产品清单；检查最终 NSIS 及安装后目录，写明版本、来源、许可证、对应正文及内容摘要。
 
 ## 候选产物与正式门槛
