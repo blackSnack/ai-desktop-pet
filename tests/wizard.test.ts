@@ -111,3 +111,13 @@ test("native confirmation failures never unlock action generation", async () => 
   assert.equal(w.snapshot().master.status, "review");
   assert.equal(await w.generateAction("idle"), false);
 });
+test("decoded but unusable previews cannot be accepted, old actions stay usable", async () => {
+  const b = bridge(); let empty = false;
+  const w = await ready({ createAction: async r => empty ? {...await b.createAction(r),qualityIssue:"没有透明背景"} : b.createAction(r) });
+  await complete(w); const before = w.acceptedClips(); empty = true;
+  assert.equal(await w.generateAction("petted"), false);
+  assert.equal(w.snapshot().actions.petted.status, "quality");
+  assert.ok(w.snapshot().actions.petted.candidate);
+  assert.equal(w.acceptAction("petted"), false);
+  assert.deepEqual(w.acceptedClips(), before);
+});

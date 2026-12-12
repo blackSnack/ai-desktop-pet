@@ -4,7 +4,7 @@ import type { ActionId, JobStatus, ReferenceImage, ReferenceSlot, WizardBridge }
 
 const states: Record<JobStatus, string> = {
   empty: "待处理", running: "正在处理", review: "待确认", accepted: "已确认",
-  failed: "未能读取候选，请重试", cancelled: "已取消"
+  quality: "候选不可装载", failed: "未能读取候选，请重试", cancelled: "已取消"
 };
 const actionTitles: Record<ActionId, string> = { idle: "待机", walk: "走路", petted: "摸头", lifted: "拖起" };
 const inputTypes = ["image/png", "image/jpeg", "image/webp"];

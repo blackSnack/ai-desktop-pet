@@ -4,7 +4,7 @@ export const referenceSlots = ["threeView", "front"] as const;
 export type ReferenceSlot = typeof referenceSlots[number];
 export const requiredActions = ["idle", "walk", "petted", "lifted"] as const;
 export type ActionId = typeof requiredActions[number];
-export type JobStatus = "empty" | "running" | "review" | "accepted" | "failed" | "cancelled";
+export type JobStatus = "empty" | "running" | "review" | "accepted" | "quality" | "failed" | "cancelled";
 
 export interface ReferenceImage {
   readonly name: string;
@@ -16,6 +16,7 @@ export interface MasterCandidate {
   readonly candidateId: string;
   readonly previewSrc: string;
   readonly provenance: "synthetic" | "gateway";
+  readonly qualityIssue?: string;
 }
 export interface ActionCandidate {
   readonly candidateId: string;
@@ -23,6 +24,7 @@ export interface ActionCandidate {
   readonly actionId: ActionId;
   readonly clip: ActionClip;
   readonly provenance: "synthetic" | "gateway";
+  readonly qualityIssue?: string;
 }
 type MasterRequest = {
   readonly references: Readonly<Record<ReferenceSlot, ReferenceImage>>;
@@ -111,8 +113,9 @@ export class Wizard {
       const result = await this.bridge.createMaster({ references: { threeView, front }, signal: job.signal });
       if (this.current?.controller !== job) return false;
       if (!result?.candidateId || !result.previewSrc || result.provenance !== this.bridge.kind) throw new Error("invalid master");
-      this.master = { status: "review", accepted: this.master.accepted, candidate: result };
-      return true;
+      this.master = { status: result.qualityIssue ? "quality" : "review", accepted: this.master.accepted,
+        candidate: result, error: result.qualityIssue };
+      return !result.qualityIssue;
     } catch (error) {
       if (this.current?.controller === job) this.master = { status: "failed", accepted: this.master.accepted, error: safeMessage(error) };
       return false;
@@ -149,8 +152,9 @@ export class Wizard {
       if (this.current?.controller !== job || this.identityVersion !== identityVersion) return false;
       if (!result?.candidateId || result.identityVersion !== identityVersion || result.actionId !== id ||
           result.provenance !== this.bridge.kind || !validClip(result.clip)) throw new Error("invalid action");
-      this.actions[id] = { status: "review", accepted: this.actions[id].accepted, candidate: result };
-      return true;
+      this.actions[id] = { status: result.qualityIssue ? "quality" : "review", accepted: this.actions[id].accepted,
+        candidate: result, error: result.qualityIssue };
+      return !result.qualityIssue;
     } catch (error) {
       if (this.current?.controller === job) this.actions[id] = { status: "failed", accepted: this.actions[id].accepted, error: safeMessage(error) };
       return false;

@@ -8,7 +8,7 @@ export interface SessionProfile {
   credential: string | null;
   allowPrivateHttp: boolean;
 }
-interface Candidate { id: string; frames: string[] }
+interface Candidate { id: string; frames: string[]; qualityIssue?: string | null }
 export interface NativeInvoke { <T>(command: string, args: Record<string, unknown>): Promise<T> }
 
 const codes: Record<string, string> = {
@@ -35,6 +35,7 @@ const codes: Record<string, string> = {
   "session-limit": "本次应用会话的请求次数达到上限",
   "redirect-refused": "拒绝转发到未指定的目的地"
 };
+const qualityCodes = new Set(["transparent-padding-required","walk-panels-invalid","walk-panels-identical","subject-empty"]);
 function fail(error: unknown): never {
   const code = typeof error === "string" ? error : "";
   throw new WizardFailure(Object.hasOwn(codes, code) ? codes[code]! : "未完成，未替换现有素材");
@@ -77,7 +78,10 @@ export function nativeImageBridge(invoke: NativeInvoke): WizardBridge {
     catch (error) { fail(error); }
     finally { signal.removeEventListener("abort", abort); }
     if (signal.aborted) { abort(); throw new WizardFailure("已取消"); }
-    return { id: result.id, frames: parsed(result, ticket, count) };
+    const issue = result?.qualityIssue;
+    if (issue != null && !qualityCodes.has(issue)) fail("");
+    const frames = parsed(result, ticket, issue ? 1 : count);
+    return { id: result.id, frames, qualityIssue: issue ? codes[issue]! : undefined };
   }
   return {
     kind: "gateway",
@@ -85,7 +89,7 @@ export function nativeImageBridge(invoke: NativeInvoke): WizardBridge {
       const result = await job("request_native_master", {
         refs: { threeView: wireImage(references.threeView), front: wireImage(references.front) }
       }, signal, 1);
-      return { candidateId: result.id, previewSrc: result.frames[0]!, provenance: "gateway" };
+      return { candidateId: result.id, previewSrc: result.frames[0]!, qualityIssue: result.qualityIssue, provenance: "gateway" };
     },
     async confirmMaster(candidate) {
       try { await invoke("confirm_native_master", { candidateId: candidate.candidateId }); }
@@ -98,7 +102,7 @@ export function nativeImageBridge(invoke: NativeInvoke): WizardBridge {
     async createAction({ master, identityVersion, actionId, signal }) {
       const walk = actionId === "walk";
       const result = await job("request_native_action", { masterId: master.candidateId, action: actionId }, signal, walk ? 2 : 1);
-      return { candidateId: result.id, actionId, identityVersion, provenance: "gateway",
+      return { candidateId: result.id, actionId, identityVersion, qualityIssue: result.qualityIssue, provenance: "gateway",
         clip: { frames: result.frames, fps: walk ? 7 : actionId === "petted" ? 2 : 1, loop: walk || actionId === "idle" || actionId === "lifted" } };
     },
     prune(retain) {

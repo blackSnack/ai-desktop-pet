@@ -39,7 +39,20 @@ pub enum Action { Idle, Walk, Petted, Lifted }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Candidate { id: String, frames: Vec<String> }
+pub struct Candidate { id: String, frames: Vec<String>, quality_issue: Option<&'static str> }
+
+enum Preview {
+    Usable(Vec<Vec<u8>>),
+    Unusable { png: Vec<u8>, reason: &'static str },
+}
+impl Preview {
+    fn into_candidate(self, ticket: String) -> Candidate {
+        match self {
+            Self::Usable(frames) => Candidate { id: ticket, frames: frames.iter().map(|f| STANDARD.encode(f)).collect(), quality_issue: None },
+            Self::Unusable { png, reason } => Candidate { id: ticket, frames: vec![STANDARD.encode(png)], quality_issue: Some(reason) },
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Native(Mutex<Session>);
@@ -169,13 +182,17 @@ pub async fn request_native_master(state: State<'_, Native>, ticket: String, ref
         let refs = [ReferenceImage { media: ImageMedia::Png, bytes: &three }, ReferenceImage { media: ImageMedia::Png, bytes: &front }];
         let generated = gateway.generate_reference_image(GenerateRequest { prompt: MASTER_PROMPT, references: &refs })
             .await.map_err(classify)?;
-        let mut frames = tauri::async_runtime::spawn_blocking(move || frames(&generated.bytes, generated.media, false))
-            .await.map_err(|_| "decode-error")??;
-        let frame = Arc::new(frames.pop().ok_or("invalid-output")?);
-        Ok(Master { id: ticket.clone(), frame })
+        tauri::async_runtime::spawn_blocking(move || inspected_frames(&generated.bytes, generated.media, false))
+            .await.map_err(|_| "decode-error")?
     }.await;
-    let stored = state.complete(&ticket, result, |s, next| s.pending = Some(next.clone()))?;
-    Ok(Candidate { id: stored.id, frames: vec![STANDARD.encode(stored.frame.as_ref())] })
+    let reviewed = state.complete(&ticket, result, |s, preview| {
+        if let Preview::Usable(frames) = preview {
+            if let Some(frame) = frames.first() {
+                s.pending = Some(Master { id: ticket.clone(), frame: Arc::new(frame.clone()) });
+            }
+        }
+    })?;
+    Ok(reviewed.into_candidate(ticket))
 }
 
 #[tauri::command]
@@ -187,11 +204,10 @@ pub async fn request_native_action(state: State<'_, Native>, ticket: String, mas
         let refs = [ReferenceImage { media: ImageMedia::Png, bytes: master.frame.as_ref() }];
         let generated = gateway.generate_reference_image(GenerateRequest { prompt: action.prompt(), references: &refs })
             .await.map_err(classify)?;
-        let frames = tauri::async_runtime::spawn_blocking(move || frames(&generated.bytes, generated.media, matches!(action, Action::Walk)))
-            .await.map_err(|_| "decode-error")??;
-        Ok(Candidate { id: ticket.clone(), frames: frames.iter().map(|f| STANDARD.encode(f)).collect() })
+        tauri::async_runtime::spawn_blocking(move || inspected_frames(&generated.bytes, generated.media, matches!(action, Action::Walk)))
+            .await.map_err(|_| "decode-error")?
     }.await;
-    state.complete(&ticket, result, |_, _| {})
+    Ok(state.complete(&ticket, result, |_, _| {})?.into_candidate(ticket))
 }
 
 const MASTER_PROMPT: &str = "The first image is a three-view reference and the second is the same pet's front view. Create exactly one standing full-body realistic desktop pet, preserve face, species, markings and proportions. No text, floor, shadow, decor or props. Transparent RGBA PNG, with padding on all sides.";
@@ -256,6 +272,16 @@ fn png(image: RgbaImage) -> Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(image).write_to(&mut out, ImageFormat::Png).map_err(|_| "encode-error")?;
     Ok(out.into_inner())
+}
+fn inspected_frames(bytes: &[u8], media: ImageMedia, walk: bool) -> Result<Preview> {
+    match frames(bytes, media, walk) {
+        Ok(frames) => Ok(Preview::Usable(frames)),
+        Err(reason @ ("transparent-padding-required" | "walk-panels-invalid" | "walk-panels-identical" | "subject-empty")) => {
+            let preview = decode(bytes, media)?.thumbnail(FRAME_SIDE, FRAME_SIDE).to_rgba8();
+            Ok(Preview::Unusable { png: png(preview)?, reason })
+        }
+        Err(other) => Err(other),
+    }
 }
 fn frames(bytes: &[u8], media: ImageMedia, walk: bool) -> Result<Vec<Vec<u8>>> {
     let pixels = decode(bytes, media)?.to_rgba8();
@@ -336,7 +362,11 @@ mod tests {
     #[test]
     fn invalid_or_opaque_images_are_not_assets() {
         let flat = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
-        assert_eq!(frames(&png(flat).unwrap(), ImageMedia::Png, false), Err("transparent-padding-required"));
+        let encoded = png(flat).unwrap();
+        assert_eq!(frames(&encoded, ImageMedia::Png, false), Err("transparent-padding-required"));
+        let quality = inspected_frames(&encoded, ImageMedia::Png, false).unwrap().into_candidate("test".into());
+        assert_eq!(quality.quality_issue, Some("transparent-padding-required"));
+        assert_eq!(quality.frames.len(), 1);
         assert_eq!(frames(&[1,2], ImageMedia::Png, false), Err("decode-error"));
         let empty = RgbaImage::new(32, 32);
         assert_eq!(frames(&png(empty).unwrap(), ImageMedia::Png, false), Err("subject-empty"));

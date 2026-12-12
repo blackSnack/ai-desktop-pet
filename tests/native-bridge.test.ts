@@ -52,3 +52,11 @@ test("abort marks native ticket and rejects late results, no second generation",
   await assert.rejects(pending,/已取消/);
   assert.equal(calls.filter(x=>x==="request_native_master").length,1); assert.ok(calls.includes("abort_image_job"));
 });
+test("known quality rejection is preview-only and one attachment is enough for unusable walk", async () => {
+  const b = nativeImageBridge((async (_name: string,args: Record<string,unknown>) =>
+    ({id:args.ticket,frames:[pixel],qualityIssue:"walk-panels-invalid"})) as NativeInvoke);
+  const x = await b.createAction({master:{candidateId:"m",previewSrc:"blob:m",provenance:"gateway"},
+    identityVersion:1,actionId:"walk", signal:new AbortController().signal});
+  assert.equal(x.clip.frames.length,1); assert.ok(x.qualityIssue?.includes("两张"));
+  b.prune!(new Set());
+});
