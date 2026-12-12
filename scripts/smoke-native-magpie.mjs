@@ -4,6 +4,7 @@ import { realpath } from "node:fs/promises";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
 import { dirname, isAbsolute, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
@@ -181,6 +182,14 @@ async function probeOwnedDebugger(port, pid) {
   } catch { return "ownership-probe-error"; }
 }
 
+async function followHitProbe(app, expected) {
+  const script = fileURLToPath(new URL("./test-windows-follow-hit.ps1", import.meta.url));
+  const { stdout } = await runPowerShell("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive",
+    "-STA", "-File", script, "-PetProcessId", String(app.proc.pid), "-Expected", expected],
+    { timeout: 15000, windowsHide: true });
+  console.log(stdout.trim());
+}
+
 function expectedAppPage(page) {
   try {
     const url = new URL(page.url());
@@ -302,12 +311,31 @@ if(guard && process.argv.length===4){
       const el=document.querySelector("#stage");
       return el.getContext("2d").getImageData(0,0,el.width,el.height).data.some((v,i,a)=>i%4===0&&v===218&&a[i+1]===71&&a[i+2]===181&&a[i+3]===255);
     },undefined,{timeout:15000});
+    const toggle=app.page.locator("#follow");
+    await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
+    await followHitProbe(app,"inactive"); // A saved pet must not re-enable desktop follow on restart.
+    await toggle.press("Enter");
+    await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="true");
+    await followHitProbe(app,"active");
+    await toggle.press("Enter"); // Stop from usable controls, never via the click-through overlay.
+    await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
+    await followHitProbe(app,"inactive");
+    const stage = await app.page.locator("#stage").boundingBox();
+    assert.ok(stage);
+    const pet = { x: stage.x + stage.width / 2, y: stage.y + stage.height - 37 };
+    await app.page.mouse.click(pet.x, pet.y);
+    await app.page.waitForFunction(()=>document.querySelector("#pose")?.value==="摸头");
+    await app.page.mouse.move(pet.x, pet.y);
+    await app.page.mouse.down();
+    await app.page.mouse.move(pet.x + 45, pet.y - 20, {steps: 4});
+    await app.page.waitForFunction(()=>document.querySelector("#pose")?.value==="拎起");
+    await app.page.mouse.up();
     assert.equal(requestIndex,5);
     assert.deepEqual(problems,[]);
     console.log("Synthetic fixture evidence:", JSON.stringify({
       acceptedFixtureRequests:requestIndex, rejectedFixtureRequests:problems.length, servedWalk, walkFixture:walkReady
     }));
-    console.log("CI-only, same-source WebView2 + Rust synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas render. No real MAGPIE, signed update, or Win32 follow claim.");
+    console.log("CI-only, same-source WebView2 + Rust synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas click/drag and Win32 desktop follow canary. No real MAGPIE or signed update.");
   } finally {
     if(app){await stop(app.proc,app.page);await app.browser.close().catch(()=>{});}
     fixture.closeAllConnections();
