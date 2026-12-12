@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { changelog, checkSignatureKey, checkSignatureVersion, feed, matchSignedProvenance, overlay, updateManifest, versionFor } from './windows-release.mjs';
 
@@ -65,4 +66,59 @@ test('publish checks source run, archive, installer and signature identities', (
     handoffArtifactId: '201', handoffArchiveSha256: '4'.repeat(64), publicKeySha256: '4'.repeat(64),
     digest: '5'.repeat(64), signatureSha256: '6'.repeat(64), mode: 'release-candidate', extra: true
   })) assert.throws(() => matchSignedProvenance({...proof, [field]: wrong}, identity, digest, signature));
+});
+
+
+const workflow = readFileSync(new URL('../.github/workflows/windows-release.yml', import.meta.url), 'utf8');
+const packageChecks = readFileSync(new URL('./test-windows-package.ps1', import.meta.url), 'utf8');
+function job(name) {
+  const match = workflow.match(new RegExp('^  ' + name + ':\\n([\\s\\S]*?)(?=^  [a-z_]+:\\n|(?![\\s\\S]))', 'm'));
+  assert.ok(match, 'missing job ' + name);
+  return match[1];
+}
+
+test('PR and main picks exactly one NSIS package job and preserves the named PR check', () => {
+  const preview = job('preview');
+  const release = job('release_build');
+  assert.match(preview, /name: Windows x64 preview \(unsigned\)/);
+  assert.match(workflow, /permissions:\n  contents: read/);
+  const gate = release.match(/^    if: (.+)$/m)[1];
+  assert.ok(preview.includes('if: ' + '$' + '{{ !(' + gate + ') }}'));
+  const keys = new Map([
+    ['github.repository', 'repo'], ['github.event_name', 'event'], ['github.ref', 'ref'],
+    ['github.event.repository.private', 'private'], ['vars.WINDOWS_RELEASE_ENABLED', 'enabled']
+  ]);
+  assert.equal(gate.split(' && ').length, keys.size);
+  const gates = gate.split(' && ').map(term => {
+    const [, field, value] = /^([.\w]+) == ('[^']*'|false)$/.exec(term) ?? [];
+    assert.ok(keys.has(field));
+    return [keys.get(field), value === 'false' ? false : value.slice(1, -1)];
+  });
+  assert.equal(new Set(gates.map(([field]) => field)).size, keys.size);
+  const canonicalMain = {repo:'blackSnack/ai-desktop-pet', event:'push', ref:'refs/heads/main', private:false, enabled:'true'};
+  for (const [changes, expectSigned] of [
+    [{}, true], [{enabled:'false'}, false], [{enabled:''}, false],
+    [{event:'pull_request', ref:'refs/pull/42/merge'}, false],
+    [{event:'pull_request'}, false], [{repo:'someone/ai-desktop-pet'}, false],
+    [{private:true}, false], [{ref:'refs/heads/topic'}, false],
+  ]) {
+    const ctx = {...canonicalMain, ...changes};
+    const signed = gates.every(([field, value]) => ctx[field] === value);
+    assert.deepEqual([!signed, signed], [!expectSigned, expectSigned]);
+  }
+});
+
+test('both package paths use the same tests and verify installed notices, only verified release bytes are handed off', () => {
+  const preview = job('preview');
+  const release = job('release_build');
+  for (const steps of [preview, release]) {
+    assert.equal((steps.match(/npm run tauri -- build --ci --bundles nsis/g) ?? []).length, 1);
+    assert.equal((steps.match(/\.\/scripts\/test-windows-package\.ps1/g) ?? []).length, 1);
+    assert.ok(steps.indexOf('test-windows-package.ps1') < steps.indexOf('prepare-windows-release-notices.ps1'));
+    assert.match(steps, /smoke-windows-preview\.ps1.*-VerifyBundledNotices/);
+    assert.doesNotMatch(steps, /secrets\.|environment:|contents: write/);
+  }
+  assert.match(packageChecks, /npm run lint[\s\S]+npm test[\s\S]+npm run test:ui[\s\S]+cargo test --locked/);
+  assert.match(release, /stage release \$handoff[\s\S]+smoke-windows-preview\.ps1 -ArtifactDirectory \$handoff -VerifyBundledNotices -ReleaseCandidate[\s\S]+Get-FileHash \(Join-Path \$handoff 'ai-desktop-pet-windows-x64-setup\.exe'\)[\s\S]+steps\.smoke\.outcome == 'success'/);
+  assert.match(job('sign'), /needs: release_build/);
 });
