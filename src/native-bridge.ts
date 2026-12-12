@@ -1,6 +1,5 @@
 import { WizardFailure } from "./wizard.ts";
 import { requiredActions } from "./wizard.ts";
-import type { ActionAssets } from "./runtime.ts";
 import type { ActionId, ReferenceImage, WizardBridge } from "./wizard.ts";
 
 export interface SessionProfile {
@@ -87,16 +86,19 @@ export async function readNativePackage(invoke: NativeInvoke) {
   if (result === null) return undefined;
   if (!isVersion(result?.version) || typeof result.restoredPrevious !== "boolean" || !result.actions) fail("invalid-package");
   const own = new Set<string>();
-  const entries = {} as Pick<ActionAssets, ActionId>;
   const release = () => { for (const url of own) URL.revokeObjectURL(url); own.clear(); };
+  const decodeAction = (id: ActionId) => {
+    const encoded = result.actions[id];
+    if (!images(encoded, id === "walk" ? 2 : 1)) fail("invalid-package");
+    return clip(id, urls(encoded, own));
+  };
   try {
-    for (const id of requiredActions) {
-      const encoded = result.actions[id];
-      if (!images(encoded, id === "walk" ? 2 : 1)) fail("invalid-package");
-      entries[id] = clip(id, urls(encoded, own));
-    }
+    const clips = {
+      idle: decodeAction("idle"), walk: decodeAction("walk"),
+      petted: decodeAction("petted"), lifted: decodeAction("lifted")
+    } satisfies Record<ActionId, ReturnType<typeof clip>>;
+    return { clips, version: result.version, restoredPrevious: result.restoredPrevious, release };
   } catch { release(); fail("invalid-package"); }
-  return { clips: entries, version: result.version, restoredPrevious: result.restoredPrevious, release };
 }
 
 export function nativeImageBridge(invoke: NativeInvoke): WizardBridge {

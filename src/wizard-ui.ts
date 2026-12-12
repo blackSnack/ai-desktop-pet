@@ -64,7 +64,7 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
   let revoke = new Map<ReferenceSlot, string>();
   let playing: { id: ActionId; timer: ReturnType<typeof setInterval> } | undefined;
 
-  const cards = Object.fromEntries(requiredActions.map(id => {
+  function createActionCard(id: ActionId) {
     const row = make("section");
     const title = make("h3", actionTitles[id]);
     const status = document.createElement("wa-callout");
@@ -83,8 +83,12 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
     controls.append(g,a,play);
     row.append(title, description, img, status, controls);
     actionList.append(row);
-    return [id, { img, g, a, status, play }];
-  })) as Record<ActionId, { img: HTMLImageElement; g: UiButton; a: UiButton; status: HTMLElement; play: UiButton }>;
+    return { img, g, a, status, play };
+  }
+  const cards = {
+    idle: createActionCard("idle"), walk: createActionCard("walk"),
+    petted: createActionCard("petted"), lifted: createActionCard("lifted")
+  } satisfies Record<ActionId, ReturnType<typeof createActionCard>>;
 
   function stopPlayback() {
     if (!playing) return;

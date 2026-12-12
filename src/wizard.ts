@@ -113,13 +113,13 @@ export class Wizard {
     this.changed();
     try {
       const result = await this.bridge.createMaster({ references: { threeView, front }, signal: job.signal });
-      if (this.current?.controller !== job) return false;
+      if (!this.isCurrent(job)) return false;
       if (!result?.candidateId || !result.previewSrc || result.provenance !== this.bridge.kind) throw new Error("invalid master");
       this.master = { status: result.qualityIssue ? "quality" : "review", accepted: this.master.accepted,
         candidate: result, error: result.qualityIssue };
       return !result.qualityIssue;
     } catch (error) {
-      if (this.current?.controller === job) this.master = { status: "failed", accepted: this.master.accepted, error: safeMessage(error) };
+      if (this.isCurrent(job)) this.master = { status: "failed", accepted: this.master.accepted, error: safeMessage(error) };
       return false;
     } finally { this.end(job); }
   }
@@ -131,13 +131,13 @@ export class Wizard {
     this.changed();
     try {
       await this.bridge.confirmMaster?.(candidate);
-      if (this.current?.controller !== job) return false;
+      if (!this.isCurrent(job)) return false;
       this.identityVersion += 1;
       this.master = { status: "accepted", accepted: candidate };
       this.actions = this.emptyActions();
       return true;
     } catch (error) {
-      if (this.current?.controller === job) this.master = { ...this.master, error: safeMessage(error) };
+      if (this.isCurrent(job)) this.master = { ...this.master, error: safeMessage(error) };
       return false;
     } finally { this.end(job); }
   }
@@ -151,14 +151,14 @@ export class Wizard {
     this.changed();
     try {
       const result = await this.bridge.createAction({ master, identityVersion, actionId: id, signal: job.signal });
-      if (this.current?.controller !== job || this.identityVersion !== identityVersion) return false;
+      if (!this.isCurrent(job) || this.identityVersion !== identityVersion) return false;
       if (!result?.candidateId || result.identityVersion !== identityVersion || result.actionId !== id ||
           result.provenance !== this.bridge.kind || !validClip(result.clip)) throw new Error("invalid action");
       this.actions[id] = { status: result.qualityIssue ? "quality" : "review", accepted: this.actions[id].accepted,
         candidate: result, error: result.qualityIssue };
       return !result.qualityIssue;
     } catch (error) {
-      if (this.current?.controller === job) this.actions[id] = { status: "failed", accepted: this.actions[id].accepted, error: safeMessage(error) };
+      if (this.isCurrent(job)) this.actions[id] = { status: "failed", accepted: this.actions[id].accepted, error: safeMessage(error) };
       return false;
     } finally { this.end(job); }
   }
@@ -172,11 +172,11 @@ export class Wizard {
     this.changed();
     try {
       await this.bridge.confirmAction?.(candidate);
-      if (this.current?.controller !== job) return false;
+      if (!this.isCurrent(job)) return false;
       this.actions[id] = { status: "accepted", accepted: candidate };
       return true;
     } catch (error) {
-      if (this.current?.controller === job) this.actions[id] = { ...row, error: safeMessage(error) };
+      if (this.isCurrent(job)) this.actions[id] = { ...row, error: safeMessage(error) };
       return false;
     } finally { this.end(job); }
   }
@@ -188,10 +188,10 @@ export class Wizard {
     this.changed();
     try {
       await this.bridge.discardMaster?.(candidate);
-      if (this.current?.controller !== job) return;
+      if (!this.isCurrent(job)) return;
       this.master = this.master.accepted ? { status: "accepted", accepted: this.master.accepted } : { status: "empty" };
     } catch (error) {
-      if (this.current?.controller === job) this.master = { ...this.master, error: safeMessage(error) };
+      if (this.isCurrent(job)) this.master = { ...this.master, error: safeMessage(error) };
     } finally { this.end(job); }
   }
 
@@ -219,7 +219,7 @@ export class Wizard {
     this.changed();
     try {
       const version = await this.bridge.publish(master, clips);
-      if (this.current?.controller !== job) return undefined;
+      if (!this.isCurrent(job)) return undefined;
       return { clips: accepted, kind: this.bridge.kind, version };
     } finally { this.end(job); }
   }
@@ -232,8 +232,11 @@ export class Wizard {
     this.current = { key, controller, cancellable };
     return controller;
   }
+  private isCurrent(job: AbortController) {
+    return this.current?.controller === job;
+  }
   private end(job: AbortController) {
-    if (this.current?.controller === job) { this.current = undefined; this.changed(); }
+    if (this.isCurrent(job)) { this.current = undefined; this.changed(); }
   }
   private stop() {
     const job = this.current;
