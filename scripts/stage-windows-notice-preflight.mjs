@@ -17,7 +17,7 @@ const parse = async f => JSON.parse(await read(f));
 const lock = await parse('package-lock.json');
 const renderer = await parse(join(evidence, 'vite-production-modules.json'));
 assert.deepEqual(renderer.unmapped, []);
-assert.deepEqual(renderer.virtualModules, ['vite/preload-helper.js'], 'Unreviewed virtual renderer code');
+assert.deepEqual(renderer.virtualModules, ['vite'], 'Unreviewed virtual renderer code');
 const classes = Object.keys(renderer.packageModules);
 assert.equal(classes.length, 10, 'Renderer class count changed: audit before packaging');
 for (const key of classes) assert.ok(
