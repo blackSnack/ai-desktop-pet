@@ -13,3 +13,6 @@ pet-gateway = { path = "../crates/pet-gateway" }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = "=2.14.1"

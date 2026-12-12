@@ -31,3 +31,5 @@ dialog button:disabled { opacity: .48; }
 #image-profile { margin: .45rem 0; }
 
 #master-preview, #action-list img { background: repeating-conic-gradient(#4e4753 0% 25%, #7a757d 0% 50%) 0 0 / 16px 16px; }
+#updates-notes { max-height: 36vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+#updates-status:not([hidden]) { display: block; margin: .4rem 0; }

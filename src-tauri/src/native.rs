@@ -71,6 +71,9 @@ struct Active { ticket: String, cancelled: bool }
 struct Master { id: String, frame: Arc<Vec<u8>> }
 
 impl Native {
+    pub(crate) fn blocks_desktop_update(&self) -> bool {
+        self.lock().map_or(true, |session| session.active.is_some())
+    }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Session>> {
         self.0.lock().map_err(|_| "session-unavailable")
     }

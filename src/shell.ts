@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Runtime } from "./runtime.ts";
+import { mountDesktopUpdater } from "./updater.ts";
 import type { ActionAssets, Point, Pose } from "./runtime.ts";
 import { createDemoBridge } from "./wizard-demo.ts";
 import { mountWizard } from "./wizard-ui.ts";
@@ -88,6 +89,7 @@ const authoring = mountWizard(demo, (clips, kind) => {
   if (sceneLabel) sceneLabel.textContent = kind === "gateway" ? "AI 桌宠 · 网关素材试播" : "AI 桌宠 · 合成演示素材";
   lastDraw = "";
 });
+mountDesktopUpdater(inTauri ? invoke : undefined, () => authoring.busy());
 function profileField<T extends HTMLElement>(id: string) { return document.getElementById(id) as T; }
 const mode = profileField("wizard-mode");
 const form = profileField<HTMLFormElement>("image-profile");

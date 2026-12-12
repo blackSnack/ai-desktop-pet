@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI 桌宠</title><link rel="stylesheet" href="/src/shell.css"></head>
 <body>
   <main>
-    <header><span id="scene-label">AI 桌宠 · 合成演示素材</span><button id="open-wizard" type="button">创角</button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="close" type="button" aria-label="退出">×</button></header>
+    <header><span id="scene-label">AI 桌宠 · 合成演示素材</span><button id="open-wizard" type="button">创角</button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="open-updates" type="button" aria-haspopup="dialog">更新</button><button id="close" type="button" aria-label="退出">×</button></header>
     <canvas id="stage" aria-label="宠物动作区域"></canvas>
     <footer><output id="pose" role="status">待机</output><span>点击摸头 · 按住拖拽</span></footer>
   </main>
@@ -60,6 +60,19 @@
         <button id="wizard-cancel-job" type="button" hidden>取消当前操作</button>
         <button id="wizard-reset" type="button">清空本次创角</button>
         <button id="wizard-close" type="button">关闭</button>
+      </div>
+    </article>
+  </dialog>
+  <dialog id="updates-panel" aria-labelledby="updates-title">
+    <article>
+      <h2 id="updates-title">版本与更新</h2>
+      <p>当前版本：<output id="installed-app-version">未读取</output></p>
+      <output id="updates-status" role="status">准备中…</output>
+      <pre id="updates-notes" aria-label="版本变更" hidden></pre>
+      <div class="wizard-actions">
+        <button id="updates-check" type="button" disabled>检查更新</button>
+        <button id="updates-install" type="button" hidden>下载并安装（将重启）</button>
+        <button id="updates-close" type="button">关闭</button>
       </div>
     </article>
   </dialog>
