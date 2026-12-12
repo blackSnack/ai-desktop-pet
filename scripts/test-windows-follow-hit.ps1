@@ -24,6 +24,8 @@ public static class PetHitTest {
   [DllImport("user32.dll")] public static extern bool EnumWindows(Each each, IntPtr unused);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr h, int index);
+  [DllImport("user32.dll")] public static extern int SetWindowLongW(IntPtr h, int index, int style);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint which);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder text, int length);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
@@ -85,13 +87,21 @@ try {
   $canary.FormBorderStyle = 'None'
   $canary.ShowInTaskbar = $false
   $canary.TopMost = $true
+  $canary.BackColor = [Drawing.Color]::FromArgb(35,185,69)
   $canary.add_MouseDown({ param($sender,$event) if ($event.Button -eq 'Left') { $received.down++ } })
   $canary.add_MouseUp({ param($sender,$event) if ($event.Button -eq 'Left') { $received.up++ } })
   $canary.Show()
+  $noActivate = 0x08000000
+  [void][PetHitTest]::SetWindowLongW($canary.Handle,-20,([PetHitTest]::GetWindowLongW($canary.Handle,-20) -bor $noActivate))
+  if (([PetHitTest]::GetWindowLongW($canary.Handle,-20) -band $noActivate) -eq 0) {
+    throw 'Cannot prevent the test target from jumping ahead of the pet during clicks'
+  }
   # Place the visible canary immediately below the follow surface in z-order.
   # The HWND check cannot stand in for physical input. The first six valid
   # pairs also drive left down/up through Win32 on this disposable CI desktop.
   $ok = 0
+  $pixel = [Drawing.Bitmap]::new(1,1)
+  $screen = [Drawing.Graphics]::FromImage($pixel)
   for ($i=0; $i -lt 8; $i++) {
     $rect = [PetHitTest+Rect]::new()
     if (-not [PetHitTest]::GetWindowRect($overlay, [ref]$rect)) { throw 'Pet HWND disappeared' }
@@ -102,7 +112,10 @@ try {
     }
     [Windows.Forms.Application]::DoEvents()
     if (-not [PetHitTest]::GetWindowRect($overlay, [ref]$rect)) { throw 'Pet HWND disappeared' }
-    $passed = $true
+    # Verify z-order as well as receiver, so a canary covering the pet cannot
+    # yield a false green. A visible magenta synthetic sprite pixel excludes a
+    # pass when transparency styling accidentally blanks the whole pet.
+    $passed = [PetHitTest]::GetWindow($overlay, 2) -eq $canary.Handle
     # Upper blank corner and center of the sprite's draw box (x=78,y=97
     # at 156x144), across the dedicated top-level pet window.
     $positions = @()
@@ -112,6 +125,13 @@ try {
       $p.y = $rect.top + [int]($height*$sample.y)
       $hwnd = [PetHitTest]::WindowFromPhysicalPoint($p)
       if ([PetHitTest]::GetAncestor($hwnd, 2) -ne $canary.Handle) { $passed = $false }
+      $screen.CopyFromScreen($p.x,$p.y,0,0,$pixel.Size)
+      $rgb = $pixel.GetPixel(0,0)
+      if ($positions.Count -eq 0) {
+        if (!($rgb.G -ge 165 -and $rgb.R -le 70 -and $rgb.B -le 110)) { $passed = $false }
+      } else {
+        if (!($rgb.R -ge 175 -and $rgb.G -le 110 -and $rgb.B -ge 130)) { $passed = $false }
+      }
       $positions += $p
     }
     if ($passed) {
@@ -136,6 +156,8 @@ try {
   if ($ok -lt 6) { throw 'Windows did not route both pet rectangle points to the underlying canary' }
   Write-Output "Win32 overlay hit-test and SendInput: blank and sprite-region clicks reached independent canary, $ok/8 paired checks, $($received.down) down and $($received.up) up."
 } finally {
+  if ($screen) { $screen.Dispose() }
+  if ($pixel) { $pixel.Dispose() }
   $canary.Dispose()
   [void][PetHitTest]::SetCursorPos($originalCursor.x,$originalCursor.y)
 }
