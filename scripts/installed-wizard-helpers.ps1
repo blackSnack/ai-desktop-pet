@@ -103,7 +103,16 @@ function Run-InstalledWizard {
   Click-App @('获取模型') 'profile-model-refresh'
   $combo = Wait-AppControl @('图像编辑模型') 'profile-model-choice'
   Click-Control $combo
-  Click-App @('Nano Banana 3')
+  $model = Wait-AppControl @('Nano Banana 3')
+  # A native WebView2 select popup can report the parent HWND at the
+  # option's coordinates. Select exactly the owned option via its UIA
+  # pattern; the application and loopback gateway still verify the result.
+  $selection=$null
+  if($model.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)){
+    ([Windows.Automation.SelectionItemPattern]$selection).Select()
+  }else{
+    Click-Control $model
+  }
   Click-App @('了解生成会上传所选图片，且可能计费') 'profile-consent'
   Click-App @('应用到本次会话') 'profile-apply'
   $initial=Invoke-RestMethod "$gateway/fixture-proof"
