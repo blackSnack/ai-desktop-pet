@@ -17,6 +17,7 @@ const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protocol {
+    MagpieImageEditsJson,
     OpenAiImagesEdit,
     GeminiGenerateContent,
 }
@@ -133,7 +134,9 @@ impl Gateway {
                 return Err(GatewayError::InvalidCredential);
             }
             let value = match protocol {
-                Protocol::OpenAiImagesEdit => format!("Bearer {value}"),
+                Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => {
+                    format!("Bearer {value}")
+                }
                 Protocol::GeminiGenerateContent => value.to_owned(),
             };
             let mut value = HeaderValue::from_str(&value)
@@ -147,7 +150,12 @@ impl Gateway {
             .no_proxy()
             .referer(false)
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(120))
+            // Magpie's Flow adapter allows ten minutes for one image; leave
+            // time to transfer the final reply rather than timing out early.
+            .timeout(Duration::from_secs(match protocol {
+                Protocol::MagpieImageEditsJson => 620,
+                _ => 120,
+            }))
             .build().map_err(|_| GatewayError::InvalidConfiguration)?;
         Ok(Self { client, endpoint, protocol, model: model.to_owned(), credential })
     }
@@ -170,12 +178,13 @@ impl Gateway {
         }
         let builder = self.client.post(self.endpoint.clone());
         let builder = match self.protocol {
+            Protocol::MagpieImageEditsJson => magpie_request(builder, &self.model, prompt, refs),
             Protocol::OpenAiImagesEdit => openai_request(builder, &self.model, prompt, refs)?,
             Protocol::GeminiGenerateContent => gemini_request(builder, prompt, refs),
         };
         let builder = if let Some(value) = &self.credential {
             let name = match self.protocol {
-                Protocol::OpenAiImagesEdit => AUTHORIZATION,
+                Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => AUTHORIZATION,
                 Protocol::GeminiGenerateContent => HeaderName::from_static("x-goog-api-key"),
             };
             builder.header(name, value.clone())
@@ -204,7 +213,7 @@ fn endpoint(
 ) -> Result<Url, GatewayError> {
     if model.is_empty() || model.len() > 128 || !model.bytes().all(|b| {
         b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-            || (protocol == Protocol::OpenAiImagesEdit && b == b'/')
+            || (protocol != Protocol::GeminiGenerateContent && b == b'/')
     }) {
         return Err(GatewayError::InvalidConfiguration);
     }
@@ -233,7 +242,9 @@ fn endpoint(
     let mut segments = url.path_segments_mut().map_err(|_| GatewayError::InvalidConfiguration)?;
     segments.pop_if_empty();
     match protocol {
-        Protocol::OpenAiImagesEdit => { segments.push("images").push("edits"); }
+        Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => {
+            segments.push("images").push("edits");
+        }
         Protocol::GeminiGenerateContent => {
             segments.push("models").push(&format!("{model}:generateContent"));
         }
@@ -255,6 +266,21 @@ fn openai_request(
     Ok(builder.multipart(form))
 }
 
+fn magpie_request(
+    builder: RequestBuilder, model: &str, prompt: &str, refs: &[ReferenceImage<'_>],
+) -> RequestBuilder {
+    let images: Vec<String> = refs.iter().map(|reference| {
+        format!("data:{};base64,{}", reference.media.mime(), STANDARD.encode(reference.bytes))
+    }).collect();
+    builder.json(&json!({
+        "model": model,
+        "prompt": prompt,
+        "n": 1,
+        "response_format": "b64_json",
+        "image": images
+    }))
+}
+
 fn gemini_request(builder: RequestBuilder, prompt: &str, refs: &[ReferenceImage<'_>]) -> RequestBuilder {
     let mut parts = vec![json!({"text": prompt})];
     parts.extend(refs.iter().map(|reference| json!({"inlineData": {
@@ -268,8 +294,8 @@ fn gemini_request(builder: RequestBuilder, prompt: &str, refs: &[ReferenceImage<
 }
 
 fn parse_image(protocol: Protocol, value: &Value) -> Result<GeneratedImage, GatewayError> {
-    let (encoded, expected) = match protocol {
-        Protocol::OpenAiImagesEdit => (
+    let (encoded, mut expected) = match protocol {
+        Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => (
             value.pointer("/data/0/b64_json").and_then(Value::as_str)
                 .ok_or(GatewayError::MissingInlineImage)?,
             None,
@@ -284,10 +310,30 @@ fn parse_image(protocol: Protocol, value: &Value) -> Result<GeneratedImage, Gate
             (blob["data"].as_str().ok_or(GatewayError::InvalidResponse)?, Some(media))
         }
     };
+    let encoded = if protocol == Protocol::MagpieImageEditsJson {
+        let trimmed = encoded.trim();
+        if let Some(data) = trimmed.strip_prefix("data:") {
+            let (prefix, payload) = data.split_once(',').ok_or(GatewayError::InvalidImage)?;
+            let mime = prefix.strip_suffix(";base64").ok_or(GatewayError::InvalidImage)?;
+            expected = Some(ImageMedia::from_mime(mime).ok_or(GatewayError::InvalidImage)?);
+            payload
+        } else {
+            trimmed
+        }
+    } else {
+        encoded
+    };
     if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
         return Err(GatewayError::ResponseTooLarge);
     }
-    let bytes = STANDARD.decode(encoded).map_err(|_| GatewayError::InvalidImage)?;
+    let bytes = if protocol == Protocol::MagpieImageEditsJson
+        && encoded.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        let compact: Vec<u8> = encoded.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        STANDARD.decode(compact)
+    } else {
+        STANDARD.decode(encoded)
+    }.map_err(|_| GatewayError::InvalidImage)?;
     let media = checked_media(&bytes).ok_or(GatewayError::InvalidImage)?;
     if expected.is_some_and(|v| v != media) {
         return Err(GatewayError::InvalidImage);
