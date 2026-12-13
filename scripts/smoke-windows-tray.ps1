@@ -24,6 +24,27 @@ public static class PetTrayProof {
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
  [DllImport("user32.dll")] static extern uint SendInput(uint count,Input[] data,int size);
+ public delegate bool EachWindow(IntPtr hwnd,IntPtr data);
+ [DllImport("user32.dll")] private static extern bool EnumWindows(EachWindow each,IntPtr data);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] private static extern int GetWindowTextW(IntPtr hwnd,System.Text.StringBuilder buffer,int n);
+ [DllImport("user32.dll",ExactSpelling=true)] private static extern int GetWindowLongW(IntPtr hwnd,int index);
+ public static bool HasVisibleOverlay(uint processId) {
+  // Avoid FindWindowW(null, title): PowerShell binds a null [string]
+  // argument as empty, which need not mean any window class.
+  const string title="AI \u684c\u5ba0 \u00b7 \u684c\u9762";
+  int matches=0;
+  EnumWindows(delegate (IntPtr hwnd,IntPtr data) {
+   uint owner;
+   GetWindowThreadProcessId(hwnd,out owner);
+   if(owner!=processId || !IsWindowVisible(hwnd)) return true;
+   var name=new System.Text.StringBuilder(128);
+   if(GetWindowTextW(hwnd,name,name.Capacity)!=0 &&
+       String.Equals(name.ToString(),title,StringComparison.Ordinal) &&
+       (GetWindowLongW(hwnd,-20)&8)!=0) matches++;
+   return true;
+  },IntPtr.Zero);
+  return matches==1;
+ }
  public static void Click(int x,int y,bool right) {
   if(!SetCursorPos(x,y)) throw new InvalidOperationException("Failed to place runner cursor");
   var input=new Input[2]; input[0].mouse.flags=right?8u:2u; input[1].mouse.flags=right?16u:4u;
@@ -142,11 +163,7 @@ function Click-Menu([string]$Name){
   Click-Control $entry
 }
 function Pet-Visible {
-  $title = 'AI ' + [char]0x684c + [char]0x5ba0 + ' ' + [char]0xb7 + ' ' + [char]0x684c + [char]0x9762
-  $overlay=[PetTrayProof]::FindWindowW($null,$title)
-  if(!$overlay -or ![PetTrayProof]::IsWindowVisible($overlay)){return $false}
-  [uint32]$ownerId=0;[void][PetTrayProof]::GetWindowThreadProcessId($overlay,[ref]$ownerId)
-  return ($ownerId -eq $App.Id)
+  return [PetTrayProof]::HasVisibleOverlay([uint32]$App.Id)
 }
  . (Join-Path $PSScriptRoot 'installed-wizard-helpers.ps1')
 try{
