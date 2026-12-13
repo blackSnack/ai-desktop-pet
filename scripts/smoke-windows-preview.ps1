@@ -97,8 +97,10 @@ try {
         } finally {
             if (!$fixtureProc.HasExited) { $fixtureProc.Kill($true); [void]$fixtureProc.WaitForExit(5000) }
         }
+        "Installed native tray and WebView2 interaction used a synthetic fixture only; no real provider or signed update used." >> $env:GITHUB_STEP_SUMMARY
+    } else {
+        "No real provider, signed update, or WebView2 interaction used." >> $env:GITHUB_STEP_SUMMARY
     }
-    "No real provider, signed update, or WebView2 interaction used." >> $env:GITHUB_STEP_SUMMARY
 } finally {
     if ($null -ne $app -and -not $app.HasExited) {
         [void]$app.CloseMainWindow()
