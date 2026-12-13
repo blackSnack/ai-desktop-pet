@@ -51,7 +51,7 @@
           <wa-checkbox id="profile-model-manual">手动指定模型</wa-checkbox>
           <wa-input id="profile-model" maxlength="128" spellcheck="false" label="图像编辑模型标识" hidden disabled size="small"></wa-input>
         </details>
-        <wa-checkbox id="profile-consent" required>了解生成会上传所选图片，且可能计费</wa-checkbox>
+        <label class="profile-consent"><input type="checkbox" id="profile-consent" required><span>了解生成会上传所选图片，且可能计费</span></label>
         <div class="wizard-controls">
           <button type="submit" class="native-primary" id="profile-apply">应用到本次会话</button>
           <wa-button type="button" id="profile-demo" appearance="outlined">回到演示</wa-button>

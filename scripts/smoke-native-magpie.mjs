@@ -283,7 +283,13 @@ if (guard && process.argv.length===4 && process.argv[2]==="--installed-fixture")
     await page.locator('#profile-model-choice option[value="gflow/nano3"]').waitFor({state:"attached"});
     assert.equal(await page.locator("#profile-model-choice").inputValue(),"");
     await page.locator("#profile-model-choice").selectOption("gflow/nano3");
-    await page.locator("#profile-consent").click();
+    const consent = page.getByRole("checkbox", { name: "了解生成会上传所选图片，且可能计费", exact: true });
+    assert.equal(await consent.isChecked(),false);
+    assert.ok(await page.locator("#profile-apply").isDisabled());
+    await consent.focus();
+    await page.keyboard.press("Space");
+    assert.equal(await consent.isChecked(),true);
+    assert.equal(await page.locator("#profile-apply").isDisabled(),false);
     await page.locator("#profile-apply").click();
     await status(page,"profile-status","已应用");
     assert.equal(requestIndex,0,"Applying native profile must not call gateway");

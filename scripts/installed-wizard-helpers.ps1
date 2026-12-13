@@ -143,6 +143,11 @@ function Run-InstalledWizard {
   }else{
     Click-Control $model
   }
+  $expand=$null
+  if($combo.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$expand) -and
+      $expand.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Expanded){
+    $expand.Collapse()
+  }
   Confirm-ImageConsent
   Click-App @('应用到本次会话') 'profile-apply'
   $initial=Invoke-RestMethod "$gateway/fixture-proof"

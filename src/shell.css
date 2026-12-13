@@ -84,6 +84,9 @@ button:focus-visible, a:focus-visible { outline: 2px solid #f5bb7c; outline-offs
 #profile-model-choice:disabled {opacity:.68}
 #profile-model-advanced {border:1px solid #554960;border-radius:7px;padding:.45rem .6rem}
 #profile-model-advanced[open] wa-checkbox {margin-block:.45rem}
+.profile-consent { display:flex; align-items:center; gap:.55rem; min-height:36px; cursor:pointer; }
+.profile-consent input { flex:none; width:17px; height:17px; margin:0; accent-color:#b4f0dc; }
+.profile-consent input:focus-visible { outline:2px solid #b4f0dc; outline-offset:3px; }
 .native-primary { background:#294638; color:#fff; border:1px solid transparent; border-radius:8px; padding:0 14px; min-height:36px; font:inherit; cursor:pointer; }
 .native-primary:disabled { opacity:.55; cursor:default; }
 .native-primary:focus-visible { outline:2px solid #477961; outline-offset:2px; }

@@ -38,6 +38,13 @@ try {
   assert.ok(await model.isDisabled());
   assert.equal(await page.locator("#profile-model").isVisible(),false);
   assert.ok(await page.locator("#profile-apply").evaluate(el=>el.disabled));
+  const consent = page.getByRole("checkbox", { name: "了解生成会上传所选图片，且可能计费", exact: true });
+  assert.equal(await consent.isChecked(),false);
+  await consent.focus();
+  await page.keyboard.press("Space");
+  assert.equal(await consent.isChecked(),true);
+  await page.keyboard.press("Space");
+  assert.equal(await consent.isChecked(),false);
   await page.setViewportSize({width:1120,height:760});
   const options = await page.locator(".workflow-card").first().boundingBox();
   const preview = await page.locator(".preview-card").boundingBox();
