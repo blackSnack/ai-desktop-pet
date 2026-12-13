@@ -5,7 +5,7 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT 
 $path=[IO.Path]::GetFullPath($App.Path)
 $prefix=[IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')+'\pet-install-smoke-'
 if (!$path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($path) -cne 'ai-desktop-pet.exe'){throw 'Not the owned smoke installation'}
-Add-Type -AssemblyName WindowsBase,UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName WindowsBase,UIAutomationClient,UIAutomationTypes,System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;

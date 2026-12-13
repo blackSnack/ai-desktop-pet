@@ -39,8 +39,36 @@ function Set-ControlValue($Element,[string]$Text){
   }
   $Element.SetFocus(); $pattern.SetValue($Text)
 }
+function Open-ReferencePicker([string]$Label,[string]$Id){
+  $inputControl=Wait-AppControl @($Label) $Id
+  if([PetTrayProof]::GetForegroundWindow() -ne $main){throw 'Reference picker main window is not foreground'}
+  # Chromium exposes both the file input and its internal Choose File button.
+  # Activate the native accessible control rather than guessing which pixels
+  # inside the composite field are the button.
+  $button=$inputControl.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new(
+      [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))
+  $target=if($button -and $button.Current.IsEnabled){$button}else{$inputControl}
+  $invoke=$null
+  if($target.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){
+    $invoke.Invoke()
+    return
+  }
+  $target.SetFocus()
+  [void](Await {
+    if([PetTrayProof]::GetForegroundWindow() -ne $main){return}
+    $focus=[Windows.Automation.AutomationElement]::FocusedElement
+    for($i=0;$focus -and $i -lt 8;$i++){
+      if([Windows.Automation.Automation]::Compare($target,$focus) -or
+          [Windows.Automation.Automation]::Compare($inputControl,$focus)){return $true}
+      $focus=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($focus)
+    }
+  } "focused owned reference picker: $Id")
+  if([PetTrayProof]::GetForegroundWindow() -ne $main){throw 'Reference picker lost foreground before input'}
+  [Windows.Forms.SendKeys]::SendWait(' ')
+}
 function Pick-Reference([string]$Label,[string]$Id,[string]$File){
-  Click-App @($Label) $Id
+  Open-ReferencePicker $Label $Id
   $dialog=Await {
     $dialogH=[PetTrayProof]::GetForegroundWindow()
     if(!$dialogH -or $dialogH -eq $main){return}
