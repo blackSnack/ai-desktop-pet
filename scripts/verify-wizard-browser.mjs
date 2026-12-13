@@ -4,14 +4,15 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 // UI-only Chromium check: no Tauri IPC and synthetic pictures only.
-const app = await createServer({ server: { host: "127.0.0.1", port: 0 } });
+const app = await createServer({ server: { host: "127.0.0.1", port: 0, hmr: false, watch: {ignored:["**/.local/**","**/src-tauri/target/**"]} } });
 let browser;
 try {
   await app.listen();
   const base = app.resolvedUrls.local[0];
   const baseOrigin = new URL(base).origin;
-  browser = await chromium.launch();
+  browser = await chromium.launch(process.env.PET_UI_BROWSER === "msedge" ? {channel:"msedge"} : {});
   const page = await browser.newPage({ viewport: { width: 440, height: 344 }, serviceWorkers: "block" });
+  page.setDefaultTimeout(12000);
   const external = [];
   const pageErrors = [];
   page.on("pageerror", error => pageErrors.push(error.message));
@@ -22,51 +23,45 @@ try {
     }
     return route.continue();
   });
-  await page.goto(base);
+  await page.goto(base,{waitUntil:"domcontentloaded"});
   await page.evaluate(() => Promise.all(['wa-dialog','wa-button','wa-input','wa-select','wa-callout'].map(x => customElements.whenDefined(x))));
-  const launch = page.getByRole("button", { name: "创角", exact: true });
-  const dialog = page.locator("#wizard");
+  const launch = page.getByRole("button", { name: "创建主宠", exact: true });
   const field = page.locator("#ref-threeView");
   const model = page.locator("#profile-model-choice");
   const master = page.locator("#master-generate");
   const publish = page.locator("#wizard-publish");
   const button = name => page.getByRole("button", {name, exact:true});
 
-  await launch.focus();
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(() => document.getElementById("wizard").open && document.activeElement?.id === "ref-threeView");
-  // A native modal makes background DOM inert but Chromium can still pass
-  // through browser chrome at a traversal boundary (activeElement is body).
-  // Reject any focus on background page controls and require real traversal
-  // inside the modal rather than pinning focus on the initial input.
-  for (const key of ["Tab", "Shift+Tab"]) {
-    const visited = new Set();
-    for (let i = 0; i < 24; i++) {
-      await page.keyboard.press(key);
-      const focus = await dialog.evaluate(el => {
-        const active = document.activeElement;
-        return {
-          modal: el.shadowRoot.querySelector("dialog").matches(":modal"),
-          inside: active === el || el.contains(active),
-          boundary: active === document.body || active === null,
-          name: active?.id || active?.localName
-        };
-      });
-      assert.ok(focus.modal);
-      assert.ok(focus.inside || focus.boundary, `${key} step ${i + 1} escaped to ${focus.name}`);
-      if (focus.inside) visited.add(focus.name);
-    }
-    assert.ok(visited.size >= 3, `${key} did not traverse dialog controls: ${[...visited]}`);
-  }
-  await page.evaluate(() => document.getElementById("follow").focus());
-  assert.equal(await page.evaluate(() => document.activeElement?.id === "follow"), false);
-  await page.keyboard.press("Escape");
-  await page.waitForFunction(() => !document.getElementById("wizard").open && document.activeElement?.id === "open-wizard");
-  await launch.focus();
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(() => document.activeElement?.id === "ref-threeView");
-  assert.equal(await model.evaluate(el => el.value),"suggested");
+  assert.equal(await page.locator("#create-panel").isVisible(), true);
+  assert.equal(await page.locator("#settings-panel").isVisible(), false);
+  assert.equal(await model.inputValue(),"");
+  assert.ok(await model.isDisabled());
+  assert.equal(await page.locator("#profile-model").isVisible(),false);
   assert.ok(await page.locator("#profile-apply").evaluate(el=>el.disabled));
+  const consent = page.getByRole("checkbox", { name: "了解生成会上传所选图片，且可能计费", exact: true });
+  assert.equal(await consent.isChecked(),false);
+  await consent.focus();
+  await page.keyboard.press("Space");
+  assert.equal(await consent.isChecked(),true);
+  await page.keyboard.press("Space");
+  assert.equal(await consent.isChecked(),false);
+  await page.setViewportSize({width:1120,height:760});
+  const options = await page.locator(".workflow-card").first().boundingBox();
+  const preview = await page.locator(".preview-card").boundingBox();
+  assert.ok(options && preview && preview.x > options.x + options.width);
+  for (const [width,height] of [[896,608],[747,507],[400,320]]) {
+    await page.setViewportSize({width,height});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= window.innerWidth));
+    const next=page.locator("#workflow-next");
+    await next.scrollIntoViewIfNeeded();
+    assert.ok(await next.isVisible());
+  }
+  await page.setViewportSize({width:1120,height:760});
+  await launch.focus();
+  await page.keyboard.press("Enter");
+  await page.locator('[data-workflow-step="refs"]').focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(()=>document.activeElement?.id==="step-refs");
   assert.ok(await master.evaluate(el=>el.disabled));
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR4nGMwUZD5j4wZSBcAAPlaFvGMEx9IAAAAAElFTkSuQmCC", "base64");
   await field.setInputFiles({ name: "three.png", mimeType: "image/png", buffer: png });
@@ -75,9 +70,10 @@ try {
   await field.setInputFiles([]);
   assert.ok(!(await page.locator("#preview-threeView").evaluate(el=>el.hidden)));
   await page.locator("#ref-front").setInputFiles({ name: "front.png", mimeType: "image/png", buffer: png });
+  await page.locator('[data-workflow-step="master"]').click();
   await page.waitForFunction(() => !document.getElementById("master-generate").disabled);
   assert.equal(await page.locator("#master-prompt").isVisible(),false);
-  await button("加载母版演示").click();
+  await master.click();
   await page.getByText("待确认",{exact:true}).waitFor();
   await button("确认母版").click();
   assert.ok(await publish.evaluate(el=>el.disabled));
@@ -86,9 +82,12 @@ try {
     await button(label+"：确认").click();
   }
   assert.ok(!(await publish.evaluate(el=>el.disabled)));
-  await button("装到窗口试播").click();
-  await page.waitForFunction(() => !document.getElementById("wizard").open && document.activeElement?.id === "open-wizard");
+  await page.locator('[data-workflow-step="launch"]').click();
+  await publish.click();
+  await page.waitForFunction(() => !document.getElementById("pet-panel").hidden && document.activeElement?.id === "pet-title");
   // The merged unsigned/browser updater remains visibly disabled; no network or native IPC.
+  await page.locator('[data-panel="settings-panel"]').click();
+  assert.equal(await page.locator("#create-panel").isVisible(), false);
   const openUpdates = button("更新");
   await openUpdates.focus();
   await page.keyboard.press("Enter");
@@ -100,7 +99,7 @@ try {
   await page.waitForFunction(() => !document.getElementById("updates-panel").open && document.activeElement?.id === "open-updates");
   assert.deepEqual(pageErrors,[]);
   assert.deepEqual(external,[]);
-  console.log("Chromium UI: keyboard entry/trap/Escape/restore; local reference slots, optional prompts, master and four action approvals; preview; disabled unsigned updater; no external network.");
+  console.log("Chromium UI: approval layout, 100/125/150% equivalent viewport and narrow overflow checks; keyboard workflow entry; references, master and four actions; preview and isolated updater; no external network.");
 } finally {
   await browser?.close();
   await app.close();
