@@ -87,6 +87,36 @@ function Wait-ProfileEdit([bool]$Password){
     if($found.Count -eq 1){return $found[0]}
   } "unique visible installed gateway edit (password=$Password)"
 }
+
+function Confirm-ImageConsent {
+  $control=Await {
+    if([PetTrayProof]::GetForegroundWindow() -ne $main){return}
+    $tree=[Windows.Automation.AutomationElement]::FromHandle($main)
+    $condition=[Windows.Automation.PropertyCondition]::new(
+      [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::CheckBox)
+    $eligible=@(foreach($candidate in $tree.FindAll([Windows.Automation.TreeScope]::Descendants,$condition)){
+      try {
+        $current=$candidate.Current
+        if($current.IsEnabled -and ($current.AutomationId -eq 'profile-consent' -or
+          $current.Name -match '^\s*了解生成会上传所选图片[，,]\s*且可能计费\s*$')){
+          $candidate
+        }
+      } catch [Windows.Automation.ElementNotAvailableException] {}
+    })
+    if($eligible.Count -eq 1){return $eligible[0]}
+  } 'unique installed image upload and cost consent checkbox'
+  $pattern=$null
+  if(!$control.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)){
+    throw 'Installed consent checkbox did not expose a native toggle'
+  }
+  if($pattern.Current.ToggleState -ne [Windows.Automation.ToggleState]::Off){
+    throw 'Installed upload consent must start unchecked'
+  }
+  $control.SetFocus()
+  $pattern.Toggle()
+  [void](Await {$pattern.Current.ToggleState -eq [Windows.Automation.ToggleState]::On} 'explicit installed upload consent')
+}
+
 function Run-InstalledWizard {
   $cfg = Get-Content -Raw -LiteralPath (Join-Path $FixtureDirectory 'fixture-port.txt')
   [int]$port=0
@@ -113,7 +143,7 @@ function Run-InstalledWizard {
   }else{
     Click-Control $model
   }
-  Click-App @('了解生成会上传所选图片，且可能计费') 'profile-consent'
+  Confirm-ImageConsent
   Click-App @('应用到本次会话') 'profile-apply'
   $initial=Invoke-RestMethod "$gateway/fixture-proof"
   if($initial.catalogRequests -ne 1 -or $initial.requestIndex -ne 0){throw 'Installed model selection was not a single read-only catalog request'}
