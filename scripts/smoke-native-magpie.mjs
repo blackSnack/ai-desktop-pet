@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
-import { dirname, isAbsolute, relative } from "node:path";
+import { dirname, isAbsolute, relative, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
 import { createHash } from "node:crypto";
@@ -77,10 +78,20 @@ function assertWalkFixture(input) {
 const three=sprite(36,24), front=sprite(24,28);
 const still=sprite(32,32), walk=sprite(64,32,true);
 const walkReady=assertWalkFixture(walk);
-let requestIndex=0, servedWalk=false, masterBytes;
+let requestIndex=0, servedWalk=false, masterBytes, catalogRequests=0;
 const problems=[];
 const fixture=createServer(async (req,res)=>{
+  if (process.argv[2]==="--installed-fixture" && req.method==="GET" && req.url==="/fixture-proof") {
+    res.writeHead(200,{"Content-Type":"application/json"}); res.end(JSON.stringify({catalogRequests,requestIndex,problems:problems.length,servedWalk})); return;
+  }
   try {
+    if (req.method==="GET" && req.url==="/v1/models?kind=image") {
+      assert.equal(req.headers.authorization,"Bearer CiOnlySyntheticValue");
+      catalogRequests++;
+      res.writeHead(200,{"Content-Type":"application/json"});
+      res.end(JSON.stringify({data:[{id:"gflow/nano3",display_name:"Nano Banana 3",owned_by:"gflow",kind:"image",supported_endpoint_types:["image-generation","image-edit"]}]}));
+      return;
+    }
     assert.equal(req.method,"POST");
     assert.equal(req.url,"/v1/images/edits");
     assert.equal(req.headers.authorization,"Bearer CiOnlySyntheticValue");
@@ -181,6 +192,14 @@ async function probeOwnedDebugger(port, pid) {
   } catch { return "ownership-probe-error"; }
 }
 
+async function followHitProbe(app, expected) {
+  const script = fileURLToPath(new URL("./test-windows-follow-hit.ps1", import.meta.url));
+  const { stdout } = await runPowerShell("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive",
+    "-STA", "-File", script, "-PetProcessId", String(app.proc.pid), "-Expected", expected],
+    { timeout: 15000, windowsHide: true });
+  console.log(stdout.trim());
+}
+
 function expectedAppPage(page) {
   try {
     const url = new URL(page.url());
@@ -233,7 +252,14 @@ function status(page,id,value) {
 }
 const guard = process.platform==="win32" && process.env.GITHUB_ACTIONS==="true" &&
   process.env.RUNNER_ENVIRONMENT==="github-hosted" && process.env.RUNNER_TEMP;
-if(guard && process.argv.length===4){
+if (guard && process.argv.length===4 && process.argv[2]==="--installed-fixture") {
+  const temp=await realpath(process.env.RUNNER_TEMP), proofDir=await realpath(process.argv[3]);
+  assert.match(relative(temp,proofDir),/^pet-install-smoke-[0-9a-f]{32}$/i);
+  await writeFile(join(proofDir,"fixture-three.png"),three);
+  await writeFile(join(proofDir,"fixture-front.png"),front);
+  await new Promise((ok,fail)=>{ fixture.once("error",fail); fixture.listen(0,"127.0.0.1",ok); });
+  await writeFile(join(proofDir,"fixture-port.txt"),String(fixture.address().port));
+} else if(guard && process.argv.length===4){
   const temp=await realpath(process.env.RUNNER_TEMP), binary=await realpath(process.argv[2]);
   const port=Number(process.argv[3]), rel=relative(temp,binary);
   assert.ok(Number.isInteger(port) && port > 1023 && port <= 65535);
@@ -246,20 +272,35 @@ if(guard && process.argv.length===4){
     const {page}=app;
     assert.equal(await page.evaluate(()=> "__TAURI_INTERNALS__" in window),true);
     await page.locator("#open-wizard").click();
+    await page.locator('[data-workflow-step="launch"]').click();
     // Fresh GitHub-hosted runner should not have a prior package. No app data is written or removed by the harness itself.
     await page.locator("#wizard-load-package").click();
     await status(page,"wizard-save-status","还没有本地保存的宠物");
+    await page.locator('[data-workflow-step="profile"]').click();
     await page.locator("#profile-root input").fill("http://127.0.0.1:"+fixture.address().port+"/v1");
     await page.locator("#profile-key input").fill("CiOnlySyntheticValue");
-    await page.locator("#profile-consent").click();
+    await page.locator("#profile-model-refresh").click();
+    await page.locator('#profile-model-choice option[value="gflow/nano3"]').waitFor({state:"attached"});
+    assert.equal(await page.locator("#profile-model-choice").inputValue(),"");
+    await page.locator("#profile-model-choice").selectOption("gflow/nano3");
+    const consent = page.getByRole("checkbox", { name: "了解生成会上传所选图片，且可能计费", exact: true });
+    assert.equal(await consent.isChecked(),false);
+    assert.ok(await page.locator("#profile-apply").isDisabled());
+    await consent.focus();
+    await page.keyboard.press("Space");
+    assert.equal(await consent.isChecked(),true);
+    assert.equal(await page.locator("#profile-apply").isDisabled(),false);
     await page.locator("#profile-apply").click();
     await status(page,"profile-status","已应用");
     assert.equal(requestIndex,0,"Applying native profile must not call gateway");
+    assert.equal(catalogRequests,1);
+    await page.locator('[data-workflow-step="refs"]').click();
     const png=(name,buffer)=>({name,mimeType:"image/png",buffer});
     await page.locator("#ref-threeView").setInputFiles(png("three.png",three));
     await page.locator("#preview-threeView").waitFor();
     assert.equal(await page.locator("#master-generate").evaluate(el=>el.disabled),true);
     await page.locator("#ref-front").setInputFiles(png("front.png",front));
+    await page.locator('[data-workflow-step="master"]').click();
     await page.locator("#master-generate").click();
     await page.locator("#master-preview").waitFor();
     assert.ok((await page.locator("#master-preview").getAttribute("src")).startsWith("blob:"));
@@ -286,6 +327,7 @@ if(guard && process.argv.length===4){
         throw error;
       }
     }
+    await page.locator('[data-workflow-step="launch"]').click();
     const before=await page.locator("#stage").evaluate(el=>el.toDataURL());
     await page.locator("#wizard-publish").click();
     await status(page,"scene-label","已保存宠物");
@@ -297,17 +339,43 @@ if(guard && process.argv.length===4){
     fixture.closeAllConnections();
     await new Promise(resolve=>fixture.close(resolve)); // No gateway at all for second app process.
     app=await start(binary,port);
+    await app.page.locator("#show-pet-preview").click();
     await status(app.page,"scene-label","已保存宠物");
     await app.page.waitForFunction(()=>{
       const el=document.querySelector("#stage");
       return el.getContext("2d").getImageData(0,0,el.width,el.height).data.some((v,i,a)=>i%4===0&&v===218&&a[i+1]===71&&a[i+2]===181&&a[i+3]===255);
     },undefined,{timeout:15000});
+    await app.page.locator('[data-panel="settings-panel"]').click();
+    const toggle=app.page.locator("#follow");
+    await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
+    await followHitProbe(app,"inactive"); // A saved pet must not re-enable desktop follow on restart.
+    await app.page.locator("#desktop-visible").click();
+    await app.page.waitForFunction(()=>document.querySelector("#desktop-visible")?.getAttribute("aria-pressed")==="true" && !document.querySelector("#follow")?.disabled,undefined,{polling:100});
+    await toggle.press("Enter");
+    await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="true");
+    await followHitProbe(app,"active");
+    await toggle.press("Enter"); // Stop from usable controls, never via the click-through overlay.
+    await app.page.waitForFunction(()=>document.querySelector("#follow")?.getAttribute("aria-pressed")==="false");
+    await followHitProbe(app,"active"); // Idle shown pet must also be click-through.
+    await app.page.locator("#desktop-visible").click();
+    await followHitProbe(app,"inactive");
+    await app.page.locator("#show-pet-preview").click();
+    const stage = await app.page.locator("#stage").boundingBox();
+    assert.ok(stage);
+    const pet = { x: stage.x + stage.width / 2, y: stage.y + stage.height - 37 };
+    await app.page.mouse.click(pet.x, pet.y);
+    await app.page.waitForFunction(()=>document.querySelector("#pose")?.value==="摸头");
+    await app.page.mouse.move(pet.x, pet.y);
+    await app.page.mouse.down();
+    await app.page.mouse.move(pet.x + 45, pet.y - 20, {steps: 4});
+    await app.page.waitForFunction(()=>document.querySelector("#pose")?.value==="拎起");
+    await app.page.mouse.up();
     assert.equal(requestIndex,5);
     assert.deepEqual(problems,[]);
     console.log("Synthetic fixture evidence:", JSON.stringify({
       acceptedFixtureRequests:requestIndex, rejectedFixtureRequests:problems.length, servedWalk, walkFixture:walkReady
     }));
-    console.log("CI-only, same-source WebView2 + Rust synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas render. No real MAGPIE, signed update, or Win32 follow claim.");
+    console.log("CI-only, same-source WebView2 + Rust synthetic loopback MAGPIE references, locked master, four transparent actions, save, offline restart, management-canvas click/drag and Win32 desktop follow canary. No real MAGPIE or signed update.");
   } finally {
     if(app){await stop(app.proc,app.page);await app.browser.close().catch(()=>{});}
     fixture.closeAllConnections();

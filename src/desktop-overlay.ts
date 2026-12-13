@@ -7,7 +7,7 @@ import type { FollowFrame } from "./overlay-poll.ts";
 import { Runtime } from "./runtime.ts";
 import type { ActionAssets, Point } from "./runtime.ts";
 
-interface Mode { enabled: boolean; epoch: number }
+interface Mode { visible: boolean; enabled: boolean; epoch: number }
 
 if ("__TAURI_INTERNALS__" in window && getCurrentWindow().label === "pet-overlay") void mount();
 
@@ -24,7 +24,7 @@ async function mount() {
   let clips: ActionAssets = demoAssets;
   let runtime = new Runtime(clips, bounds(), start());
   let releasePack: (() => void) | undefined;
-  let mode: Mode = { enabled: false, epoch: 0 };
+  let mode: Mode = { visible: false, enabled: false, epoch: 0 };
   let localStop = false;
   let pageVisible = !document.hidden;
   let activePointer: number | null = null;
@@ -92,7 +92,7 @@ async function mount() {
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   }
   stage.addEventListener("pointerdown", (e) => {
-    if (!mode.enabled || activePointer !== null || e.button !== 0 || !runtime.press(e.pointerId, point(e))) return;
+    if (!mode.visible || activePointer !== null || e.button !== 0 || !runtime.press(e.pointerId, point(e))) return;
     activePointer = e.pointerId;
     syncMotion(); // stop scheduling before giving this pointer to the drag path
     stage.setPointerCapture(e.pointerId);
@@ -117,11 +117,11 @@ async function mount() {
 
   function render(now: number) {
     renderer = 0;
-    if (!mode.enabled || !pageVisible) return;
+    if (!mode.visible || !pageVisible) return;
     const current = runtime.tick(last ? now - last : 0);
     last = now;
     syncMotion();
-    const walking = current.pose === "idle" && !wantsReserve() && !localStop && movement.state === "move";
+    const walking = mode.enabled && current.pose === "idle" && !wantsReserve() && !localStop && movement.state === "move";
     if (walking && movement.state === "move" && movement.facing !== 0) facing = movement.facing;
     const walk = clips.walk;
     const frame = walking ? walk.frames[Math.floor(now * walk.fps / 1000) % walk.frames.length]! : current.frame;
@@ -148,13 +148,15 @@ async function mount() {
       activePointer = null;
     }
     syncMotion();
-    if (pageVisible && mode.enabled && renderer === 0) { last = 0; renderer = requestAnimationFrame(render); }
-    if ((!pageVisible || !mode.enabled) && renderer !== 0) { cancelAnimationFrame(renderer); renderer = 0; }
+    if (pageVisible && mode.visible && renderer === 0) { last = 0; renderer = requestAnimationFrame(render); }
+    if ((!pageVisible || !mode.visible) && renderer !== 0) { cancelAnimationFrame(renderer); renderer = 0; }
   }
+  let loadRevision = 0;
   async function loadPack(epoch: number) {
+    const ownRevision = ++loadRevision;
     try {
       const owned = await readNativePackage(invoke);
-      if (epoch !== mode.epoch || !mode.enabled || activePointer !== null) { owned?.release(); return; }
+      if (ownRevision !== loadRevision || epoch !== mode.epoch || !mode.visible || activePointer !== null) { owned?.release(); return; }
       const previous = releasePack;
       releasePack = owned?.release;
       if (owned) activate({ ...owned.clips, landed: { frames: [owned.clips.idle.frames[0]!], fps: 4, loop: false } });
@@ -163,15 +165,15 @@ async function mount() {
     } catch { /* Keep last usable loaded assets; the management window owns errors. */ }
   }
   function apply(next: Mode) {
-    if (!Number.isSafeInteger(next?.epoch) || typeof next.enabled !== "boolean" || next.epoch < mode.epoch
-        || (next.epoch === mode.epoch && next.enabled === mode.enabled)) return;
+    if (!Number.isSafeInteger(next?.epoch) || typeof next.visible !== "boolean" || typeof next.enabled !== "boolean" || next.epoch < mode.epoch
+        || (next.epoch === mode.epoch && next.enabled === mode.enabled && next.visible === mode.visible)) return;
     poll.update(false, pageVisible, true); // invalidate in-flight results from previous mode
     mode = next;
     appliedReserve = false;
     localStop = false;
     activePointer = null;
     movement = {state: "idle"};
-    if (next.enabled) {
+    if (next.visible) {
       // Reset a cancelled previous session's in-window reaction.
       runtime = new Runtime(clips, bounds(), start());
       void loadPack(next.epoch);
@@ -181,12 +183,14 @@ async function mount() {
 
   document.addEventListener("visibilitychange", updateVisibility);
   const unlisten = await nativeWindow.listen<Mode>("pet-follow-mode", event => apply(event.payload));
+  const unlistenPackage = await nativeWindow.listen("pet-package-changed", () => { if (mode.visible) void loadPack(mode.epoch); });
   window.addEventListener("pagehide", () => {
     poll.update(false, false, true);
     if (renderer) cancelAnimationFrame(renderer);
     observer.disconnect();
     releasePack?.();
     unlisten();
+    unlistenPackage();
   }, {once: true});
   apply(await invoke<Mode>("desktop_follow_mode", {}));
 }

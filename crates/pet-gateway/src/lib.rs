@@ -7,13 +7,15 @@ use reqwest::{
     Client, RequestBuilder,
 };
 use serde_json::{json, Value};
-use std::{fmt, io::Cursor, time::Duration};
+use std::{collections::BTreeMap, fmt, io::Cursor, time::Duration};
 use url::{Host, Url};
 
 const MAX_REFERENCES: usize = 3;
 const MAX_INPUT_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+const MAX_CATALOG_ROWS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protocol {
@@ -129,34 +131,13 @@ impl Gateway {
         policy: TransportPolicy,
     ) -> Result<Self, GatewayError> {
         let endpoint = endpoint(api_root, protocol, model, credential.is_some(), policy)?;
-        let credential = credential.map(|value| {
-            if value.is_empty() || value.len() > 4096 || value.bytes().any(|b| !b.is_ascii_graphic()) {
-                return Err(GatewayError::InvalidCredential);
-            }
-            let value = match protocol {
-                Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => {
-                    format!("Bearer {value}")
-                }
-                Protocol::GeminiGenerateContent => value.to_owned(),
-            };
-            let mut value = HeaderValue::from_str(&value)
-                .map_err(|_| GatewayError::InvalidCredential)?;
-            value.set_sensitive(true);
-            Ok(value)
-        }).transpose()?;
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .referer(false)
-            .connect_timeout(Duration::from_secs(8))
-            // Magpie's Flow adapter allows ten minutes for one image; leave
-            // time to transfer the final reply rather than timing out early.
-            .timeout(Duration::from_secs(match protocol {
-                Protocol::MagpieImageEditsJson => 620,
-                _ => 120,
-            }))
-            .build().map_err(|_| GatewayError::InvalidConfiguration)?;
+        let credential = build_credential(protocol, credential)?;
+        // Magpie's Flow adapter allows ten minutes for one image; leave
+        // time to transfer the final reply rather than timing out early.
+        let client = build_client(Duration::from_secs(match protocol {
+            Protocol::MagpieImageEditsJson => 620,
+            _ => 120,
+        }))?;
         Ok(Self { client, endpoint, protocol, model: model.to_owned(), credential })
     }
 
@@ -182,42 +163,44 @@ impl Gateway {
             Protocol::OpenAiImagesEdit => openai_request(builder, &self.model, prompt, refs)?,
             Protocol::GeminiGenerateContent => gemini_request(builder, prompt, refs),
         };
-        let builder = if let Some(value) = &self.credential {
-            let name = match self.protocol {
-                Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => AUTHORIZATION,
-                Protocol::GeminiGenerateContent => HeaderName::from_static("x-goog-api-key"),
-            };
-            builder.header(name, value.clone())
-        } else {
-            builder
-        };
-        let mut response = builder.send().await.map_err(transport_error)?;
-        check_status(response.status().as_u16())?;
-        if response.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
-            return Err(GatewayError::ResponseTooLarge);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if chunk.len() > MAX_BODY_BYTES - bytes.len() {
-                return Err(GatewayError::ResponseTooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| GatewayError::InvalidResponse)?;
+        let builder = with_credential(builder, self.protocol, self.credential.as_ref());
+        let value = response_json(builder, MAX_BODY_BYTES).await?;
         parse_image(self.protocol, &value)
     }
+}
+
+fn valid_model(model: &str, protocol: Protocol) -> bool {
+    !model.is_empty() && model.len() <= 128 && model.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+            || (protocol != Protocol::GeminiGenerateContent && b == b'/')
+    })
 }
 
 fn endpoint(
     api_root: &str, protocol: Protocol, model: &str, has_credential: bool, policy: TransportPolicy,
 ) -> Result<Url, GatewayError> {
-    if model.is_empty() || model.len() > 128 || !model.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-            || (protocol != Protocol::GeminiGenerateContent && b == b'/')
-    }) {
+    if !valid_model(model, protocol) {
         return Err(GatewayError::InvalidConfiguration);
     }
-    let mut url = Url::parse(api_root).map_err(|_| GatewayError::InvalidConfiguration)?;
+    let mut url = versioned_root(api_root, protocol, has_credential, policy)?;
+    let mut segments = url.path_segments_mut().map_err(|_| GatewayError::InvalidConfiguration)?;
+    segments.pop_if_empty();
+    match protocol {
+        Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => {
+            segments.push("images").push("edits");
+        }
+        Protocol::GeminiGenerateContent => {
+            segments.push("models").push(&format!("{model}:generateContent"));
+        }
+    }
+    drop(segments);
+    Ok(url)
+}
+
+// A bare Magpie host denotes its documented v1 root. Keep an explicit
+// reverse-proxy/version prefix intact for both discovery and generation.
+fn versioned_root(api_root: &str, protocol: Protocol, has_credential: bool, policy: TransportPolicy) -> Result<Url, GatewayError> {
+    let url = Url::parse(api_root).map_err(|_| GatewayError::InvalidConfiguration)?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
         || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
         || url.fragment().is_some() || !url.path().bytes().all(|b| {
@@ -239,18 +222,162 @@ fn endpoint(
             return Err(GatewayError::InsecureTransport);
         }
     }
-    let mut segments = url.path_segments_mut().map_err(|_| GatewayError::InvalidConfiguration)?;
-    segments.pop_if_empty();
-    match protocol {
-        Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => {
-            segments.push("images").push("edits");
-        }
-        Protocol::GeminiGenerateContent => {
-            segments.push("models").push(&format!("{model}:generateContent"));
-        }
+    let mut url = url;
+    if protocol == Protocol::MagpieImageEditsJson && url.path() == "/" {
+        url.set_path("/v1");
     }
-    drop(segments);
     Ok(url)
+}
+
+fn build_credential(protocol: Protocol, credential: Option<&str>) -> Result<Option<HeaderValue>, GatewayError> {
+    credential.map(|value| {
+        if value.is_empty() || value.len() > 4096 || value.bytes().any(|b| !b.is_ascii_graphic()) {
+            return Err(GatewayError::InvalidCredential);
+        }
+        let value = match protocol {
+            Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => format!("Bearer {value}"),
+            Protocol::GeminiGenerateContent => value.to_owned(),
+        };
+        let mut value = HeaderValue::from_str(&value).map_err(|_| GatewayError::InvalidCredential)?;
+        value.set_sensitive(true);
+        Ok(value)
+    }).transpose()
+}
+
+fn build_client(timeout: Duration) -> Result<Client, GatewayError> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .referer(false)
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(timeout)
+        .build().map_err(|_| GatewayError::InvalidConfiguration)
+}
+
+fn with_credential(builder: RequestBuilder, protocol: Protocol, credential: Option<&HeaderValue>) -> RequestBuilder {
+    match credential {
+        Some(credential) => builder.header(match protocol {
+            Protocol::MagpieImageEditsJson | Protocol::OpenAiImagesEdit => AUTHORIZATION,
+            Protocol::GeminiGenerateContent => HeaderName::from_static("x-goog-api-key"),
+        }, credential.clone()),
+        None => builder,
+    }
+}
+
+async fn response_json(builder: RequestBuilder, max_bytes: usize) -> Result<Value, GatewayError> {
+    let mut response = builder.send().await.map_err(transport_error)?;
+    check_status(response.status().as_u16())?;
+    if response.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(GatewayError::ResponseTooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        if chunk.len() > max_bytes - bytes.len() {
+            return Err(GatewayError::ResponseTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| GatewayError::InvalidResponse)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageModel {
+    pub id: String,
+    pub label: String,
+    pub provider: Option<String>,
+    pub is_group: bool,
+    /// The catalog advertises image-edit, not a live-generation success.
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageCatalog {
+    pub models: Vec<ImageModel>,
+    pub incomplete: bool,
+}
+
+/// Read only what the selected Magpie gateway exposes to this credential.
+/// The documented unfiltered endpoint lists chat models, not drawers.
+pub async fn list_magpie_image_models(
+    api_root: &str, credential: Option<&str>, policy: TransportPolicy,
+) -> Result<ImageCatalog, GatewayError> {
+    let protocol = Protocol::MagpieImageEditsJson;
+    let mut endpoint = versioned_root(api_root, protocol, credential.is_some(), policy)?;
+    endpoint.path_segments_mut().map_err(|_| GatewayError::InvalidConfiguration)?.pop_if_empty().push("models");
+    endpoint.query_pairs_mut().append_pair("kind", "image");
+    let credential = build_credential(protocol, credential)?;
+    let client = build_client(Duration::from_secs(12))?;
+    let request = with_credential(client.get(endpoint).header("Accept", "application/json"), protocol, credential.as_ref());
+    parse_image_catalog(&response_json(request, MAX_CATALOG_BYTES).await?)
+}
+
+fn clean_label(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    // Reject control characters and bidi overrides supplied by the gateway.
+    if text.is_empty() || text.chars().count() > 128 || text.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn parse_image_catalog(value: &Value) -> Result<ImageCatalog, GatewayError> {
+    let rows = value.get("data").and_then(Value::as_array).ok_or(GatewayError::InvalidResponse)?;
+    let mut incomplete = rows.len() > MAX_CATALOG_ROWS;
+    let mut models = BTreeMap::<String, ImageModel>::new();
+    for row in rows.iter().take(MAX_CATALOG_ROWS) {
+        let Some(id) = row.get("id").and_then(Value::as_str).filter(|x| valid_model(x, Protocol::MagpieImageEditsJson)) else {
+            incomplete = true;
+            continue;
+        };
+        if row.get("kind").is_some_and(|x| x.as_str() != Some("image")) {
+            continue;
+        }
+        let verified = match row.get("supported_endpoint_types") {
+            Some(endpoints) => {
+                // Older catalogs omit edit metadata. An explicit list lacking
+                // edit support is different: do not offer such an entry.
+                let Some(endpoints) = endpoints.as_array() else { incomplete = true; continue; };
+                if !endpoints.iter().any(|x| x.as_str() == Some("image-edit")) {
+                    continue;
+                }
+                true
+            }
+            None => {
+                // An older image row may be usable, but image input on its own
+                // is not image generation, and text-only drawers can't edit.
+                if row.pointer("/modalities/input").and_then(Value::as_array)
+                    .is_some_and(|xs| !xs.iter().any(|x| x.as_str() == Some("image")))
+                    || row.pointer("/modalities/output").and_then(Value::as_array)
+                    .is_some_and(|xs| !xs.iter().any(|x| x.as_str() == Some("image")))
+                {
+                    continue;
+                }
+                false
+            }
+        };
+        let entry = ImageModel {
+            id: id.into(),
+            label: clean_label(row.get("display_name")).unwrap_or_else(|| id.into()),
+            provider: clean_label(row.get("owned_by")),
+            // Magpie documents group/<id> and auto/<id> for routing groups.
+            // A slash alone also appears in ordinary provider/model IDs.
+            is_group: id.starts_with("group/") || id.starts_with("auto/")
+                || row.get("group").and_then(Value::as_bool) == Some(true)
+                || row.get("is_group").and_then(Value::as_bool) == Some(true),
+            verified,
+        };
+        // If a server duplicates bare and typed metadata for one ID, retain
+        // the eligible typed record rather than a stale alias.
+        models.entry(id.into()).and_modify(|previous| {
+            if !previous.verified && entry.verified {
+                *previous = entry.clone();
+            }
+        }).or_insert(entry);
+    }
+    Ok(ImageCatalog { models: models.into_values().collect(), incomplete })
 }
 
 fn openai_request(

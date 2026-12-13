@@ -2,16 +2,31 @@
 <html lang="zh-CN" class="wa-dark">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AI 桌宠</title><link rel="stylesheet" href="/src/shell.css"></head>
 <body>
-  <main>
-    <header><span id="scene-label">AI 桌宠 · 合成演示素材</span><wa-button id="open-wizard" type="button" size="small" variant="brand">创角</wa-button><button id="follow" type="button" aria-pressed="false">跟随</button><button id="open-updates" type="button" aria-haspopup="dialog">更新</button><button id="close" type="button" aria-label="退出">×</button></header>
-    <canvas id="stage" aria-label="宠物动作区域"></canvas>
-    <footer><output id="pose" role="status">待机</output><span id="stage-hint">点击摸头 · 按住拖拽</span></footer>
-  </main>
-
-  <wa-dialog id="wizard" label="创角引导">
-    <wa-callout variant="neutral" id="wizard-mode" role="status" aria-live="polite">演示模式：候选和动作是内置素材，不会调用网关。试播只在本次会话，不保存到磁盘。</wa-callout>
+  <main class="panel">
+    <nav class="panel-nav" aria-label="桌宠面板">
+      <div class="panel-brand"><span aria-hidden="true">✦</span><strong>AI 桌宠</strong></div>
+      <button class="nav-button" id="show-pet-preview" type="button" data-panel="pet-panel">我的桌宠</button>
+      <button class="nav-button" id="open-wizard" type="button" data-panel="create-panel" aria-current="page">创建主宠</button>
+      <button class="nav-button" type="button" data-panel="settings-panel">设置</button>
+      <button class="nav-button tray-button" id="close" type="button">收起到托盘</button>
+    </nav>
+    <div class="panel-content">
+      <section id="create-panel" class="page-section create-page" aria-labelledby="create-title">
+        <h1 id="create-title" tabindex="-1">创建主宠</h1>
+        <p class="muted">从两张参考图开始，把一只宠物带到桌面。</p>
+        <div id="wizard">
+          <nav class="workflow-nav" aria-label="创建进度">
+            <button type="button" data-workflow-step="profile" aria-current="step">01 配置网关</button>
+            <button type="button" data-workflow-step="refs">02 参考图片</button>
+            <button type="button" data-workflow-step="master">03 母版与动作</button>
+            <button type="button" data-workflow-step="launch">04 装载桌宠</button>
+          </nav>
+          <div class="workflow-columns">
+            <div class="workflow-card">
+              <wa-callout variant="neutral" id="wizard-mode" role="status" aria-live="polite">演示模式不会连接网关，也不会上传图片。</wa-callout>
+        <div class="workflow-block" data-workflow-block="profile">
     <section class="wizard-step" aria-labelledby="step-profile">
-      <h2 id="step-profile">1. 设置网关与模型</h2>
+      <h2 id="step-profile" tabindex="-1">1. 设置网关与模型</h2>
       <form id="image-profile">
         <wa-select id="profile-protocol" label="图像协议" value="magpie" size="small">
           <wa-option value="magpie">MAGPIE 图片编辑（JSON）</wa-option>
@@ -19,26 +34,36 @@
           <wa-option value="gemini">Gemini 原生图片输出</wa-option>
         </wa-select>
         <wa-input id="profile-root" required maxlength="2048" placeholder="http://127.0.0.1:8080/v1" type="url" size="small"
-                  label="网关 API 基址" hint="包含版本段或代理前缀。应用设置不会发请求。"></wa-input>
-        <wa-select id="profile-model-choice" label="MAGPIE 模型" value="suggested" size="small">
-          <wa-option value="suggested">gflow/nano3（建议值，未检测）</wa-option>
-          <wa-option value="manual">自定义模型标识</wa-option>
-        </wa-select>
-        <wa-input id="profile-model" maxlength="128" spellcheck="false" label="自定义图像模型标识" hidden disabled size="small"></wa-input>
+                  label="网关 API 基址" hint="包可含 /v1 或代理前缀。"></wa-input>
         <wa-input id="profile-key" type="password" maxlength="4096" autocomplete="off" spellcheck="false" size="small"
                   label="临时凭据（如网关需要）"></wa-input>
-        <wa-checkbox id="profile-http">允许对此私有 IP 明文 HTTP 发送所选图片（不发送凭据）</wa-checkbox>
-        <wa-checkbox id="profile-consent" required>我知道点“生成”会将预览的图片发给此网关，而且可能计费</wa-checkbox>
+        <div class="catalog-row">
+          <label for="profile-model-choice">图像编辑模型</label>
+          <wa-button type="button" id="profile-model-refresh" size="small">获取模型</wa-button>
+        </div>
+        <select id="profile-model-choice" aria-describedby="profile-model-status" disabled>
+          <option value="">请先获取模型</option>
+        </select>
+        <p id="profile-model-status" class="muted" role="status">获取列表只读取模型，不生成图片。</p>
+        <details id="profile-model-advanced">
+          <summary>高级选项</summary>
+          <wa-checkbox id="profile-http">允许向这个私有 HTTP 网关发送图片（不发送凭据）</wa-checkbox>
+          <wa-checkbox id="profile-model-manual">手动指定模型</wa-checkbox>
+          <wa-input id="profile-model" maxlength="128" spellcheck="false" label="图像编辑模型标识" hidden disabled size="small"></wa-input>
+        </details>
+        <label class="profile-consent"><input type="checkbox" id="profile-consent" required><span>了解生成会上传所选图片，且可能计费</span></label>
         <div class="wizard-controls">
-          <wa-button type="submit" id="profile-apply" variant="brand">应用到本次会话</wa-button>
+          <button type="submit" class="native-primary" id="profile-apply">应用到本次会话</button>
           <wa-button type="button" id="profile-demo" appearance="outlined">回到演示</wa-button>
         </div>
         <wa-callout variant="neutral" aria-live="polite" id="profile-status" hidden></wa-callout>
       </form>
     </section>
 
+        </div>
+        <div class="workflow-block" data-workflow-block="refs" hidden>
     <section class="wizard-step" aria-labelledby="step-refs">
-      <h2 id="step-refs">2. 选择两张参考图</h2>
+      <h2 id="step-refs" tabindex="-1">2. 选择两张参考图</h2>
       <div class="wizard-grid">
         <section>
           <label for="ref-threeView">三视图拼图</label>
@@ -55,8 +80,10 @@
       </div>
     </section>
 
+        </div>
+        <div class="workflow-block" data-workflow-block="master" hidden>
     <section class="wizard-step" aria-labelledby="step-master">
-      <h2 id="step-master">3. 生成并确认母版</h2>
+      <h2 id="step-master" tabindex="-1">3. 生成并确认母版</h2>
       <details>
         <summary>查看系统提示词（可选）</summary>
         <p>不需要手写。下方只读预览展示系统实际使用的默认英语提示词。</p>
@@ -72,11 +99,13 @@
     </section>
 
     <section class="wizard-step" aria-labelledby="step-actions">
-      <h2 id="step-actions">4. 逐项预览、重试和确认动作</h2>
+      <h2 id="step-actions" tabindex="-1">4. 逐项预览、重试和确认动作</h2>
       <div id="action-list" class="wizard-grid"></div>
     </section>
+        </div>
+        <div class="workflow-block" data-workflow-block="launch" hidden>
     <section class="wizard-step" aria-labelledby="step-launch">
-      <h2 id="step-launch">5. 装载到桌面</h2>
+      <h2 id="step-launch" tabindex="-1">5. 装载到桌面</h2>
       <div class="wizard-controls">
         <wa-button id="wizard-publish" type="button" variant="brand">装到窗口试播</wa-button>
         <wa-button id="wizard-load-package" type="button">读取上次保存</wa-button>
@@ -85,8 +114,45 @@
       </div>
       <wa-callout id="wizard-save-status" variant="neutral" aria-live="polite" hidden></wa-callout>
     </section>
-    <wa-button slot="footer" id="wizard-close" type="button">关闭</wa-button>
-  </wa-dialog>
+        </div>
+              <div class="wizard-controls workflow-footer">
+                <button id="workflow-prev" type="button" hidden>上一步</button>
+                <button id="workflow-next" type="button">下一步</button>
+              </div>
+            </div>
+            <aside class="workflow-card preview-card" aria-labelledby="create-preview-title">
+              <h2 id="create-preview-title">角色预览</h2>
+              <div class="create-preview"><img id="create-image-preview" alt="桌宠形象预览" src="/demo/idle.svg"></div>
+              <p id="create-image-state">演示素材</p>
+              <p class="muted">角色与设置窗口独立显示。</p>
+            </aside>
+          </div>
+        </div>
+      </section>
+      <section id="pet-panel" class="page-section" aria-labelledby="pet-title" hidden>
+        <h1 id="pet-title" tabindex="-1">我的桌宠</h1>
+        <p id="scene-label" class="muted" role="status">AI 桌宠 · 合成演示素材</p>
+        <div class="pet-preview"><canvas id="stage" aria-label="宠物动作预览"></canvas><output id="pose" role="status">待机</output></div>
+        <p class="muted">在预览区试试摸头或按住拖拽。桌面上的宠物不遮挡点击。</p>
+        <wa-callout id="pet-visibility-status" variant="neutral" role="status" hidden></wa-callout>
+      </section>
+      <section id="settings-panel" class="page-section" aria-labelledby="settings-title" hidden>
+        <h1 id="settings-title" tabindex="-1">设置</h1>
+        <section class="settings-card" aria-labelledby="desktop-title">
+          <h2 id="desktop-title">桌面</h2>
+          <div class="setting-row"><div><strong>显示桌宠</strong><p>也可以从 Windows 托盘快捷切换。</p></div><button id="desktop-visible" type="button" aria-pressed="false">显示</button></div>
+          <div class="setting-row"><div><strong>跟随鼠标</strong><p id="stage-hint">开启后桌宠移动，但仍可点击下面的应用。</p></div><button id="follow" type="button" aria-pressed="false">开启</button></div>
+          <p id="desktop-status" role="status" hidden></p>
+        </section>
+        <section class="settings-card" aria-labelledby="updates-heading">
+          <h2 id="updates-heading">关于</h2>
+          <div class="setting-row"><div><strong>应用版本</strong><p>检查更新和版本变更记录。</p></div><button id="open-updates" type="button" aria-haspopup="dialog">更新</button></div>
+        </section>
+      </section>
+    </div>
+  </main>
+
+
   <dialog id="updates-panel" aria-labelledby="updates-title">
     <article>
       <h2 id="updates-title">版本与更新</h2>

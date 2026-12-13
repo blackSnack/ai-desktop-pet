@@ -1,5 +1,4 @@
-import type { UiButton, UiDialog } from "./ui/components.ts";
-import { connectDialogFocus } from "./ui/focus.ts";
+import type { UiButton } from "./ui/components.ts";
 import { promptPreview } from "./ui/prompt-preview.ts";
 import { showStatus } from "./ui/status.ts";
 import type { ActionAssets, ActionClip } from "./runtime.ts";
@@ -36,8 +35,8 @@ function imageState(img: HTMLImageElement, src?: string) {
   } else img.removeAttribute("src");
 }
 
-export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAssets, ActionId>, kind: WizardBridge["kind"], version?: string) => void, nativeWindow: boolean) {
-  const dialog = byId<UiDialog>("wizard");
+export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAssets, ActionId>, kind: WizardBridge["kind"], version?: string) => void, _nativeWindow: boolean) {
+
   const wizard = new Wizard(bridge);
   const disposers = new Set<WizardBridge>([bridge]);
   let trialUrls = new Set<string>();
@@ -153,8 +152,6 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
   accept.addEventListener("click", () => wizard.acceptMaster());
   discard.addEventListener("click", () => wizard.discardMasterPreview());
   cancel.addEventListener("click", () => wizard.cancel());
-  const focus = connectDialogFocus({ dialog, trigger: byId<UiButton>("open-wizard"),
-    initialTarget: () => nativeWindow ? byId("profile-root") : refs.threeView.input, onClose: stopPlayback });
   publish.addEventListener("click", async () => {
     if (!wizard.snapshot().canPublish) return;
     showStatus(saveStatus, "");
@@ -164,12 +161,11 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
       trialUrls = new Set(Object.values(result.clips).flatMap(clip => [...clip.frames]));
       apply(result.clips, result.kind, result.version);
       update();
-      focus.close();
+      byId<HTMLButtonElement>("show-pet-preview").click();
     } catch (error) {
       showStatus(saveStatus, error instanceof Error ? error.message : "未保存，保留原素材", "danger");
     }
   });
-  byId("wizard-close").addEventListener("click", focus.close);
   function reset(next?: WizardBridge) {
     for (const slot of referenceSlots) {
       refs[slot].change += 1;
@@ -198,7 +194,10 @@ export function mountWizard(bridge: WizardBridge, apply: (clips: Pick<ActionAsse
     discard.disabled = !!busy || picking;
     showStatus(masterStatus, (master.error ?? states[master.status]) + (master.accepted ? " · 已锁定母版 #" + identityVersion : ""),
       master.error || master.status === "quality" ? "warning" : master.status === "accepted" ? "success" : "neutral");
-    imageState(masterPreview, (master.candidate ?? master.accepted)?.previewSrc);
+    const newPreview = (master.candidate ?? master.accepted)?.previewSrc;
+    imageState(masterPreview, newPreview);
+    imageState(byId<HTMLImageElement>("create-image-preview"), newPreview ?? "/demo/idle.svg");
+    byId("create-image-state").textContent = master.accepted ? "已确认母版" : newPreview ? "母版候选" : "演示素材";
     const allowed = !!master.accepted && !master.candidate && !picking;
     cancel.hidden = !canCancel;
     publish.disabled = !canPublish || !allowed;
