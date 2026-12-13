@@ -228,12 +228,30 @@ function Run-InstalledWizard {
     Click-App @("$asset：生成动作")
     Click-App @("$asset：确认")
   }
-  Click-App @('04 装载桌宠')
-  Click-App @('保存并装载') 'wizard-publish'
-  [void](Await {Pet-Visible} 'installed save draws desktop pet')
   $proof=Invoke-RestMethod "$gateway/fixture-proof"
   if($proof.catalogRequests -ne 1 -or $proof.requestIndex -ne 5 -or $proof.problems -ne 0 -or !$proof.servedWalk){
     throw 'Installed wizard did not use both synthetic references and one confirmed master for its four motions'
+  }
+  Write-Host 'Installed wizard: confirmed both native file selections and five valid fixture responses.'
+  Click-App @('04 装载桌宠')
+  Click-App @('保存并装载') 'wizard-publish'
+  try {
+    [void](Await {Pet-Visible} 'installed save draws desktop pet')
+  } catch {
+    # Report only fixed proof flags from the owned panel, never UI text or
+    # credentials. The normal visible overlay assertion is still mandatory.
+    $panel=[Windows.Automation.AutomationElement]::FromHandle($main)
+    $sceneName='AI 桌宠 · 已保存宠物'
+    $warningName='已保存；暂无法在桌面显示，可从托盘重试。'
+    $scene=$panel.FindFirst([Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$sceneName))
+    $warning=$panel.FindFirst([Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$warningName))
+    $saveStatus=$panel.FindFirst([Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'wizard-save-status'))
+    $saveStatusVisible=$null -ne $saveStatus -and !$saveStatus.Current.IsOffscreen
+    Write-Host "Installed save proof: saved scene=$($null -ne $scene), overlay warning=$($null -ne $warning), visible save status=$saveStatusVisible."
+    throw
   }
   Click-App @('设置')
   Click-App @('开启') 'follow'
