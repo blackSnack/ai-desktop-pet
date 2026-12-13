@@ -83,17 +83,55 @@ function Pick-Reference([string]$Label,[string]$Id,[string]$File){
       $owner=$r.ParentProcessId
     }
   } 'owned Windows Open dialog'
-  $row=[Windows.Automation.AutomationElement]::FromHandle($dialog)
-  $condition=[Windows.Automation.AndCondition]::new(
-    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'1001'),
-    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
-  )
-  $edit=$row.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
-  if(!$edit){throw 'Owned Open dialog has no accessible filename field'}
+
+  $edit=Await {
+    if([PetTrayProof]::GetForegroundWindow() -ne $dialog){return}
+    $row=[Windows.Automation.AutomationElement]::FromHandle($dialog)
+    $editType=[Windows.Automation.PropertyCondition]::new(
+      [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+    $found=@(foreach($candidate in $row.FindAll([Windows.Automation.TreeScope]::Descendants,$editType)){
+      try {
+        $current=$candidate.Current
+        $value=$null
+        if(!$current.IsEnabled -or $current.IsOffscreen -or
+          !$candidate.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -or
+          $value.Current.IsReadOnly){continue}
+        $owner=$candidate
+        for($i=0;$owner -and $i -lt 4;$i++){
+          if([Windows.Automation.Automation]::Compare($row,$owner)){break}
+          $info=$owner.Current
+          $label=$info.LabeledBy
+          if($info.AutomationId -in @('1001','1148') -or
+            $info.Name -match '^\s*(File name|文件名)\s*[:：]?\s*$' -or
+            ($label -and $label.Current.Name -match '^\s*(File name|文件名)\s*[:：]?\s*$')){
+            $candidate
+            break
+          }
+          $owner=[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($owner)
+        }
+      } catch [Windows.Automation.ElementNotAvailableException] {}
+    })
+    if($found.Count -eq 1){return $found[0]}
+  } 'unique writable filename edit in owned Windows Open dialog'
   Set-ControlValue $edit $File
-  $confirm=$row.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'1'))
-  if(!$confirm){throw 'Owned Open dialog has no Open button'}
-  Click-Control $confirm
+  $value=$null
+  if(!$edit.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -or
+      $value.Current.Value -cne $File){throw 'File chooser did not accept the exact synthetic fixture path'}
+  $confirm=Await {
+    if([PetTrayProof]::GetForegroundWindow() -ne $dialog){return}
+    $row=[Windows.Automation.AutomationElement]::FromHandle($dialog)
+    $condition=[Windows.Automation.AndCondition]::new(
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'1'),
+      [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))
+    $button=$row.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+    if($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen){return $button}
+  } 'enabled Open button in owned file dialog'
+  $invoke=$null
+  if($confirm.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){
+    $invoke.Invoke()
+  }else{
+    Click-Control $confirm
+  }
   [void](Await {[PetTrayProof]::GetForegroundWindow() -eq $main} 'selected fixture closes Windows Open dialog')
 }
 # Chromium may expose a web component's shadow input separately from the
